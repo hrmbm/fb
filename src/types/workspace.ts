@@ -39,6 +39,7 @@ export interface ProductRow {
   condition: 'new' | 'like_new' | 'used_good' | 'used_fair';
   quantity: number;
   location: string;
+  attributes?: Record<string, string> | null;
   status: 'active' | 'draft' | 'out_of_stock' | 'archived';
   created_at: string;
   updated_at: string;
@@ -61,6 +62,7 @@ export interface ListingRow {
   price: number;
   currency: string;
   location: string;
+  attributes?: Record<string, string> | null;
   listing_url: string | null;
   proof_screenshot_url?: string | null;
   worker_status_detail?: string | null;

@@ -187,11 +187,51 @@ export async function runMarketplaceUploadJob(jobId: string): Promise<void> {
     const imageUrls = (images || []).map((img: { storage_url: string }) => img.storage_url);
     const localPhotoPaths = await downloadImagesToTemp(imageUrls, tempDir);
 
+    const catLower = String(product.category_name || '').toLowerCase();
+    const isVehicle = catLower.includes('kendaraan') || catLower.includes('vehicle');
+    const isRental = catLower.includes('properti') || catLower.includes('sewa');
+    const createPath = isVehicle
+      ? '/marketplace/create/vehicle'
+      : isRental
+      ? '/marketplace/create/rental'
+      : '/marketplace/create/item';
+    const supportsCondition = !isVehicle && !isRental && !catLower.includes('gratis');
+    const mergedAttributes: Record<string, string> = {
+      ...((product.attributes as Record<string, string>) || {}),
+      ...((listing?.attributes as Record<string, string>) || {}),
+    };
+
+    const ATTR_FIELD_MAP: Array<{ key: string; type: 'text' | 'select'; labels: string[] }> = [
+      { key: 'jenis_kendaraan', type: 'select', labels: ['Jenis kendaraan', 'Vehicle type'] },
+      { key: 'tahun', type: 'text', labels: ['Tahun', 'Year'] },
+      { key: 'merek', type: 'text', labels: ['Merek', 'Brand', 'Make'] },
+      { key: 'model', type: 'text', labels: ['Model', 'Nama model'] },
+      { key: 'jarak_tempuh', type: 'text', labels: ['Jarak tempuh', 'Mileage'] },
+      { key: 'transmisi', type: 'select', labels: ['Transmisi', 'Transmission'] },
+      { key: 'bahan_bakar', type: 'select', labels: ['Jenis bahan bakar', 'Fuel type'] },
+      { key: 'warna_eksterior', type: 'text', labels: ['Warna eksterior', 'Exterior color'] },
+      { key: 'warna_interior', type: 'text', labels: ['Warna interior', 'Interior color'] },
+      { key: 'kondisi_kendaraan', type: 'select', labels: ['Kondisi kendaraan', 'Vehicle condition'] },
+      { key: 'tipe_iklan', type: 'select', labels: ['Tipe penawaran', 'Listing type'] },
+      { key: 'jenis_properti', type: 'select', labels: ['Jenis properti', 'Property type'] },
+      { key: 'kamar_tidur', type: 'text', labels: ['Kamar tidur', 'Bedrooms'] },
+      { key: 'kamar_mandi', type: 'text', labels: ['Kamar mandi', 'Bathrooms'] },
+      { key: 'luas_m2', type: 'text', labels: ['Luas', 'Square feet'] },
+      { key: 'perabotan', type: 'select', labels: ['Perabotan', 'Furnished'] },
+      { key: 'ukuran', type: 'text', labels: ['Ukuran', 'Size'] },
+      { key: 'warna', type: 'text', labels: ['Warna', 'Color'] },
+      { key: 'bahan', type: 'text', labels: ['Bahan', 'Material'] },
+      { key: 'kapasitas_penyimpanan', type: 'text', labels: ['Kapasitas penyimpanan', 'Storage'] },
+      { key: 'platform', type: 'text', labels: ['Platform', 'Format'] },
+      { key: 'ketersediaan', type: 'select', labels: ['Ketersediaan', 'Availability'] },
+      { key: 'tag_produk', type: 'text', labels: ['Tag produk', 'Product tags'] },
+    ];
+
     await withAccountLock(job.account_id, async (context) => {
       const page = context.pages()[0] || (await context.newPage());
       await page.bringToFront();
 
-      await page.goto('https://www.facebook.com/marketplace/create/item', {
+      await page.goto(`https://www.facebook.com${createPath}`, {
         waitUntil: 'domcontentloaded',
         timeout: 60000,
       });
@@ -252,17 +292,18 @@ export async function runMarketplaceUploadJob(jobId: string): Promise<void> {
       const descriptionText = String(listing?.description || product.description || '');
       const locationText = String(listing?.location || product.location || '').trim();
 
-      // 2. Title
-      await fillFirstVisible(
-        page,
-        [
-          'input[aria-label*="Title" i]',
-          'input[aria-label*="Judul" i]',
-          'label:has-text("Title") input',
-          'label:has-text("Judul") input',
-        ],
-        titleText
-      );
+      if (createPath === '/marketplace/create/item') {
+        await fillFirstVisible(
+          page,
+          [
+            'input[aria-label*="Title" i]',
+            'input[aria-label*="Judul" i]',
+            'label:has-text("Title") input',
+            'label:has-text("Judul") input',
+          ],
+          titleText
+        );
+      }
 
       // 3. Price
       await fillFirstVisible(
@@ -276,30 +317,50 @@ export async function runMarketplaceUploadJob(jobId: string): Promise<void> {
         priceText
       );
 
-      // 4. Category
-      await selectDropdownOption(
-        page,
-        [
-          '[aria-label*="Category" i]',
-          '[aria-label*="Kategori" i]',
-          'label:has-text("Category")',
-          'label:has-text("Kategori")',
-        ],
-        [product.category_name || 'Miscellaneous', 'Lainnya', 'Miscellaneous', 'Electronics', 'Furniture']
-      );
+      if (createPath === '/marketplace/create/item') {
+        await selectDropdownOption(
+          page,
+          [
+            '[aria-label*="Category" i]',
+            '[aria-label*="Kategori" i]',
+            'label:has-text("Category")',
+            'label:has-text("Kategori")',
+          ],
+          [product.category_name || 'Miscellaneous', 'Lainnya', 'Miscellaneous', 'Electronics', 'Furniture']
+        );
+      }
 
-      // 5. Condition
-      const conditionCandidates = CONDITION_LABELS[product.condition] || CONDITION_LABELS.new;
-      await selectDropdownOption(
-        page,
-        [
-          '[aria-label*="Condition" i]',
-          '[aria-label*="Kondisi" i]',
-          'label:has-text("Condition")',
-          'label:has-text("Kondisi")',
-        ],
-        conditionCandidates
-      );
+      if (supportsCondition) {
+        const conditionCandidates = CONDITION_LABELS[product.condition] || CONDITION_LABELS.new;
+        await selectDropdownOption(
+          page,
+          [
+            '[aria-label*="Condition" i]',
+            '[aria-label*="Kondisi" i]',
+            'label:has-text("Condition")',
+            'label:has-text("Kondisi")',
+          ],
+          conditionCandidates
+        );
+      }
+
+      for (const def of ATTR_FIELD_MAP) {
+        const val = mergedAttributes[def.key];
+        if (!val) continue;
+        if (def.type === 'select') {
+          await selectDropdownOption(
+            page,
+            def.labels.flatMap((l) => [`[aria-label*="${l}" i]`, `label:has-text("${l}")`]),
+            [String(val)]
+          );
+        } else {
+          await fillFirstVisible(
+            page,
+            def.labels.flatMap((l) => [`input[aria-label*="${l}" i]`, `label:has-text("${l}") input`]),
+            String(val)
+          );
+        }
+      }
 
       // 6. Description
       await fillFirstVisible(

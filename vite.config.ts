@@ -1,13 +1,20 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
-import fs from 'fs';
-import path from 'path';
+import fs from 'node:fs';
+import path from 'node:path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
+const BUILD_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+
 export default defineConfig(() => {
+  const basePath = process.env.VITE_BASE_PATH || '/';
+
   return {
-    base: process.env.VITE_BASE_PATH || '/',
+    base: basePath,
+    define: {
+      __APP_BUILD_ID__: JSON.stringify(BUILD_ID),
+    },
     plugins: [
       react(),
       tailwindcss(),
@@ -15,7 +22,7 @@ export default defineConfig(() => {
         registerType: 'autoUpdate',
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png'],
         manifest: {
-          id: './',
+          id: basePath,
           name: 'Omni Marketplace',
           short_name: 'OmniMarket',
           description:
@@ -23,8 +30,8 @@ export default defineConfig(() => {
           theme_color: '#0F172A',
           background_color: '#F8FAFC',
           display: 'standalone',
-          start_url: './',
-          scope: './',
+          start_url: basePath,
+          scope: basePath,
           icons: [
             {
               src: 'pwa-192x192.png',
@@ -47,10 +54,18 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          skipWaiting: true,
+          clientsClaim: true,
+          cleanupOutdatedCaches: true,
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,jpg}'],
-          navigateFallbackDenylist: [/^\/api\//],
+          navigateFallback: 'index.html',
+          navigateFallbackDenylist: [/^\/api\//, /\/version\.json$/],
           runtimeCaching: [
+            {
+              urlPattern: /\/version\.json$/i,
+              handler: 'NetworkOnly',
+            },
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
               handler: 'CacheFirst',
@@ -76,16 +91,23 @@ export default defineConfig(() => {
         },
       }),
       {
-        name: 'github-pages-spa-fallback',
+        name: 'github-pages-spa-and-version',
         apply: 'build',
         closeBundle(error?: Error): void {
           if (error) return;
           const distDir = path.resolve(import.meta.dirname, 'dist');
           const indexHtml = path.join(distDir, 'index.html');
           const notFoundHtml = path.join(distDir, '404.html');
+          const nojekyll = path.join(distDir, '.nojekyll');
+          const versionFile = path.join(distDir, 'version.json');
           if (fs.existsSync(indexHtml)) {
             fs.copyFileSync(indexHtml, notFoundHtml);
           }
+          fs.writeFileSync(nojekyll, '');
+          fs.writeFileSync(
+            versionFile,
+            JSON.stringify({buildId: BUILD_ID, builtAt: new Date().toISOString()})
+          );
         },
       },
     ],

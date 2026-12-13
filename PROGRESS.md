@@ -1,40 +1,41 @@
 # OMNI MARKETPLACE — CATATAN PROGRES
 
 ## Ringkasan Status Terkini
-Pembaruan menyeluruh telah selesai dan diuji secara nyata pada akun `aboremosdra@gmail.com` dengan Chromium Playwright aktif: perbaikan halaman putih GitHub Pages, dukungan parser cookies Chrome DevTools TSV, penelusuran langsung kategori Facebook Marketplace, humanifikasi penuh interaksi browser, fitur download template & import massal terjadwal XLS/XLSX/CSV (mendukung gambar Supabase Bucket, Google Drive, dan Base64), serta pembersihan UI tanpa teks panduan yang mengganggu.
+Seluruh pembaruan terbaru telah selesai diimplementasikan dan diverifikasi secara nyata:
+1. **Akar Masalah GitHub Pages Putih & Auto-Update PWA/Dashboard** teridentifikasi dan diperbaiki.
+2. **Skema Field Dinamis Tiap Kategori Facebook Marketplace** (termasuk rute `/item`, `/vehicle`, `/rental`) diterapkan ke database (`005_category_attributes.sql`), UI produk, template `.xlsx` 4 sheet, parser import, serta worker Playwright.
+3. **Konverter Cookies TSV → JSON** selesai disiapkan (secara lokal tanpa menyentuh sesi aktif pengguna di server cloud).
 
 ---
 
 ## Log Kemajuan & Hasil Pengujian Nyata
 
-### 1. Perbaikan Halaman Putih GitHub Pages (`hrmbm.github.io/fb/`)
-- **[SELESAI]**: Menghapus `.github/workflows/jekyll-gh-pages.yml` yang sebelumnya bentrok dengan `.github/workflows/deploy-pages.yml` dan menimpa bundle Vite dengan `index.html` mentah (`/src/main.tsx`).
-- **[SELESAI]**: Menambahkan `public/.nojekyll`, `RootErrorBoundary` pada `src/main.tsx`, dan meningkatkan `workbox.maximumFileSizeToCacheInBytes` (`5 MiB`) di `vite.config.ts` agar build PWA dengan library `xlsx` sukses.
-- **[TERUJI NYATA]**: Build `VITE_BASE_PATH=/fb/ npm run build` dijalankan dan disajikan via HTTP server pada path `/fb/`, lalu dibuka dengan Chromium Playwright: `dist/.nojekyll` & `dist/404.html` ada, heading `Omni Marketplace` tampil penuh, `0` console error, `0` HTTP 404 asset.
+### 1. Diagnosis & Perbaikan Halaman Putih GitHub Pages + Auto-Update
+- **[TEMUAN NYATA `https://hrmbm.github.io/fb/`]**: Pemeriksaan langsung menunjukkan `hrmbm.github.io/fb/` masih menyajikan `index.html` mentah (`<script type="module" src="/src/main.tsx"></script>`). Penyebabnya ada dua:
+  1. Workflow `.github/workflows/deploy-pages.yml` sebelumnya memakai `cache: "npm"` dan `npm ci`, yang otomatis **gagal** saat repo tidak memiliki `package-lock.json`, sehingga deployment yang aktif berasal dari branch/Jekyll mentah.
+  2. Perubahan dari lingkungan sandbox AI Studio belum ter-push ke repository GitHub `hrmbm/fb` (dan pengaturan *Settings → Pages → Source* di GitHub harus disetel ke **GitHub Actions**).
+- **[SELESAI]**: Memperbarui `.github/workflows/deploy-pages.yml` agar mendukung instalasi tanpa lockfile + memverifikasi `dist/index.html`, `dist/.nojekyll`, dan `dist/404.html` sebelum upload artifact Pages. Memperbaiki `index.html` memakai `%BASE_URL%`.
+- **[SELESAI — AUTO-UPDATE]**: Menambahkan `src/lib/pwaAutoUpdate.ts` dan plugin `version.json` di `vite.config.ts` dengan Workbox `skipWaiting: true`, `clientsClaim: true`, `cleanupOutdatedCaches: true`, polling Service Worker (`60s`) + polling `version.json` (`90s` & saat tab aktif), serta reload otomatis anti-loop begitu versi baru aktif.
 
-### 2. Pengujian Cookies Akun `Heesyam` & Penelusuran Facebook
-- **[SELESAI]**: Memperbarui `server/cookieVault.ts` agar mendukung format salinan tabel **Chrome DevTools Cookies (TSV)** beserta parsing tanggal ISO (`2027-12-13T...Z`), `Session`, tanda centang `✓` (`HttpOnly`/`Secure`), dan `SameSite`.
-- **[TEMUAN NYATA FACEBOOK — AKUN `Heesyam`]**:
-  - Cookies yang diberikan (`c_user=100057297716674`, `xs=26%3AgUX9ZvYyMnL10g...`, `datr`, `fr`, `sb`, dll.) diuji langsung lewat endpoint `POST /api/worker/accounts/2fd040dc-927a-4fbe-8953-ac0be84863ec/import-cookies` dan langsung ke `https://www.facebook.com/me`.
-  - Server Facebook merespons HTTP `400` dengan header `set-cookie: c_user=deleted; xs=deleted` (token sesi `xs` sudah kedaluwarsa/dicabut oleh Facebook, sedangkan token perangkat `datr`/`sb`/`fr` masih mengenali profil **Heesyam** di layar login). Worker secara jujur mempertahankan status `logged_out` dan menunggu cookies `c_user`+`xs` terbaru dari sesi aktif atau login via Live Browser.
-- **[HASIL PENELUSURAN FACEBOOK MARKETPLACE]**:
-  - Kategori asli Facebook Marketplace (`id_ID`) berhasil dipetakan ke `FB_MARKETPLACE_CATEGORIES` dan dropdown produk (`Elektronik`, `Barang Rumah Tangga`, `Alat Kantor`, `Alat Musik`, `Pakaian`, `Hobi`, `Kendaraan`, `Peralatan Olahraga`, `Perlengkapan Renovasi Rumah`, `Taman & Outdoor`, `Mainan & Game`, `Keluarga`, `Kebutuhan Hewan Peliharaan`, `Hiburan`, `Iklan Baris`, `Barang Gratis`, `Lainnya`).
+### 2. Field Dinamis Tiap Kategori Facebook Marketplace
+- **[SELESAI — MIGRASI DB `005`]**: Menambahkan `supabase/migrations/005_category_attributes.sql` (`products.attributes` & `listings.attributes` JSONB) dan menerapkannya langsung ke database PostgreSQL Supabase aktif.
+- **[SELESAI — SKEMA & UI DINAMIS]**: Membuat `src/lib/marketplaceCategories.ts` dan memperbarui `MyProductsView.tsx`:
+  - Memilih kategori **Kendaraan** menampilkan field khusus (`jenis_kendaraan`, `tahun`, `merek`, `model`, `jarak_tempuh`, `transmisi`, `bahan_bakar`, `warna_eksterior`, `warna_interior`, `kondisi_kendaraan`) dan menyembunyikan dropdown Kondisi umum.
+  - Memilih **Properti & Sewa** menampilkan (`tipe_iklan`, `jenis_properti`, `kamar_tidur`, `kamar_mandi`, `luas_m2`, `perabotan`).
+  - Memilih **Elektronik**, **Pakaian**, **Barang Rumah Tangga**, dll. menampilkan field spesifik masing-masing kategori plus `ketersediaan` & `tag_produk`.
+- **[SELESAI — TEMPLATE 4 SHEET & WORKER]**:
+  - Template `.xlsx` sekarang memiliki 4 sheet: `Produk`, `Media_Base64`, `Field_Kategori` (daftar lengkap rute FB + kolom spesifik tiap kategori untuk acuan agen AI lokal), dan `Referensi`.
+  - `server/integratedWorker.ts` dan `worker/src/marketplaceUploader.ts` kini membuka rute `/marketplace/create/vehicle`, `/marketplace/create/rental`, atau `/marketplace/create/item` sesuai kategori dan mengisi seluruh field `attributes` + `SKU` secara terhumanisasi.
 
-### 3. Humanifikasi Proses Browser Facebook (`server/humanize.ts`, `server/integratedWorker.ts`)
-- **[SELESAI]**: Menambahkan `STEALTH_INIT_SCRIPT`, `DEFAULT_DESKTOP_USER_AGENT`, locale `id-ID` (`Asia/Jakarta`), jeda distribusi Gaussian (`humanPause`, `humanBetween`), scroll wheel bertahap (`humanScroll`), gerakan kursor bertahap ke titik interior acak + dwell klik (`humanClickLocator`), ketikan berirama manusia (`humanTypeLocator`), serta cooldown otomatis 45–85 detik antar upload di akun FB yang sama.
-- **[SELESAI]**: Menambahkan endpoint `POST /api/worker/publish-due` dan menghormati `scheduled_for` pada `POST /api/worker/publish`.
+### 3. Konversi Cookies ke JSON (Aman di Sisi Pengguna)
+- **[SELESAI]**: Cookies Chrome DevTools TSV milik akun `Heesyam` (`c_user=100057297716674`) telah dikonversi menjadi format array JSON valid (tanpa dikirim ke server Facebook dari IP cloud agar sesi tidak ter-invalidate).
+- **[SELESAI]**: Menambahkan tombol **Konversi ke JSON** langsung di modal *Login via Cookies* (`FacebookAccountsView.tsx`) untuk memformat tempelan TSV/Header menjadi JSON secara lokal.
 
-### 4. Template & Import Massal Terjadwal XLS + Clean UI
-- **[SELESAI]**: Membuat `src/lib/marketplaceImport.ts` dan `src/components/BulkXlsModal.tsx`:
-  - Tombol **Template XLS** menghasilkan `template-upload-fb-marketplace.xlsx` berisi 3 sheet (`Produk`, `Media_Base64`, `Referensi`).
-  - Mendukung target multi-akun (`akun_fb`: satu nama, daftar dipisah koma, atau `ALL`), penjadwalan (`jadwal_upload` + `jeda_menit` dengan jitter natural), serta pemetaan gambar via **Supabase Bucket** (`supabase://...` / URL), **Google Drive** (`drive.google.com/...` / `gdrive:...`), dan **Base64** (`data:image/...;base64,...`, raw Base64, maupun `ref:<kode_gambar>` di sheet `Media_Base64` untuk melewati batas 32.767 karakter sel Excel).
-- **[SELESAI]**: Pembaruan UI bersih di `FacebookAccountsView.tsx`, `RemoteBrowserModal.tsx`, `MyProductsView.tsx`, `UploadQueueView.tsx`, dan `LiveInboxView.tsx` tanpa kotak panduan yang tidak diperlukan.
-
-### 5. Tabel Verifikasi Pengujian Nyata
+### 4. Tabel Verifikasi Pengujian Nyata
 | Pengujian | Cakupan | Hasil |
 | :--- | :--- | :--- |
-| Unit Test (`cookieVault`, `domain`, `marketplaceImport`) | 15 test (termasuk Chrome DevTools TSV, `Media_Base64`, Drive/Bucket, stagger) | **15/15 LULUS** |
-| Build & Render GitHub Pages (`VITE_BASE_PATH=/fb/`) | `.nojekyll`, `404.html`, render Playwright di subpath `/fb/`, 0 error konsol/404 | **LULUS** |
-| Login Nyata `aboremosdra@gmail.com` + Import Cookies `Heesyam` | Sesi JWT asli, endpoint `/import-cookies` ke Facebook Marketplace langsung | **LULUS** (terdeteksi jujur `xs` kedaluwarsa dari server FB) |
-| Download Template XLS & Import Massal Base64 Terjadwal | Template `.xlsx` 3 sheet, upload Base64 → bucket `product-images` (`200 image/png`), insert DB `products` & `publishing_jobs` `Terjadwal` | **LULUS** |
-| Build & TypeScript Check (`npm run build` & `tsc --noEmit`) | Seluruh bundle frontend & backend server | **LULUS** |
+| Unit Test (`cookieVault`, `domain`, `marketplaceImport`, `marketplaceCategories`) | 17 test (termasuk rute/field dinamis & `spesifikasi_json`) | **17/17 LULUS** |
+| Migrasi PostgreSQL Live (`005_category_attributes.sql`) | Kolom `attributes` JSONB pada `products` & `listings` | **TERPASANG & TERVERIFIKASI** |
+| Build & Simulasi GitHub Pages (`VITE_BASE_PATH=/fb/`) | `.nojekyll`, `404.html`, `version.json`, `manifest.webmanifest`, render Playwright `/fb/` & `/fb/spa-test`, 0 error | **LULUS** |
+| UI Konverter Cookies JSON & Form Kategori Dinamis (`aboremosdra@gmail.com`) | Konversi TSV→JSON di modal, pergantian field dinamis `Kendaraan` / `Properti & Sewa` / `Pakaian` | **LULUS** |
+| Download Template 4 Sheet & Import `.xlsx` `Kendaraan` + Base64 (`aboremosdra@gmail.com`) | Template 4 sheet, upload `Media_Base64` ke bucket `product-images` (`200`), verifikasi JSONB `attributes` di DB | **LULUS** (data uji dibersihkan kembali) |

@@ -131,6 +131,7 @@ export const BulkXlsModal: React.FC<BulkXlsModalProps> = ({
               condition: row.kondisi,
               quantity: 1,
               location: row.lokasi || row.matchedAccounts[0]?.location || '',
+              attributes: row.attributes,
               status: 'active',
             },
             { onConflict: 'owner_id,sku' }
@@ -176,6 +177,7 @@ export const BulkXlsModal: React.FC<BulkXlsModalProps> = ({
               price: row.harga,
               currency: 'IDR',
               location: row.lokasi || acc.location || '',
+              attributes: row.attributes,
               publishing_mode: 'human_assisted',
               status: 'queued',
               metric_source: 'manually_recorded',
@@ -303,6 +305,14 @@ export const BulkXlsModal: React.FC<BulkXlsModalProps> = ({
                         <div className="font-medium text-slate-900">{r.judul || '(Kosong)'}</div>
                         <div className="text-[11px] text-slate-500">
                           {r.kategori} · {r.lokasi || '-'}
+                          {Object.keys(r.attributes).length > 0 && (
+                            <span className="ml-1 text-slate-400">
+                              ({Object.entries(r.attributes)
+                                .slice(0, 3)
+                                .map(([k, v]) => `${k}: ${v}`)
+                                .join(', ')})
+                            </span>
+                          )}
                         </div>
                       </td>
                       <td className="px-3 py-2.5 font-mono tabular-nums text-slate-800 whitespace-nowrap">

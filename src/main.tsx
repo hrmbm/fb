@@ -1,7 +1,10 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
+import { setupAutoUpdate } from './lib/pwaAutoUpdate';
 import './index.css';
+
+setupAutoUpdate();
 
 interface ErrorBoundaryState {
   error: Error | null;

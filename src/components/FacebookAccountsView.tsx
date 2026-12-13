@@ -181,6 +181,84 @@ export const FacebookAccountsView: React.FC<FacebookAccountsViewProps> = ({
     }
   };
 
+  const handleFormatCookiesToJson = () => {
+    const raw = cookieText.trim();
+    if (!raw) {
+      setCookieError('Tempel data cookies terlebih dahulu untuk dikonversi ke JSON.');
+      return;
+    }
+    try {
+      if (raw.startsWith('[') || raw.startsWith('{')) {
+        const parsed = JSON.parse(raw);
+        setCookieText(JSON.stringify(parsed, null, 2));
+        setCookieError(null);
+        return;
+      }
+      const lines = raw.split(/\r?\n/).map((l) => l.trimEnd()).filter((l) => l.trim().length > 0);
+      const out: Array<Record<string, unknown>> = [];
+      const toEpoch = (exp: string) => {
+        if (!exp || /^session$/i.test(exp.trim())) return Math.floor(Date.now() / 1000) + 180 * 86400;
+        const num = Number(exp);
+        if (Number.isFinite(num) && num > 0) return num > 1e12 ? Math.floor(num / 1000) : Math.floor(num);
+        const ms = Date.parse(exp);
+        return Number.isFinite(ms) ? Math.floor(ms / 1000) : Math.floor(Date.now() / 1000) + 180 * 86400;
+      };
+      const normSameSite = (v: string) => {
+        const s = v.trim().toLowerCase();
+        if (s === 'strict') return 'Strict';
+        if (s === 'lax') return 'Lax';
+        return 'None';
+      };
+      const isDevTools = lines.some((l) => {
+        const c = l.split('\t');
+        return c.length >= 4 && c[2]?.includes('facebook') && c[3]?.startsWith('/');
+      });
+      if (isDevTools) {
+        for (const l of lines) {
+          const c = l.split('\t');
+          if (c.length < 4 || !c[0]) continue;
+          const sameSite = normSameSite(c[8] || '');
+          out.push({
+            name: c[0].trim(),
+            value: c[1] ?? '',
+            domain: (c[2] || '.facebook.com').trim(),
+            path: (c[3] || '/').trim() || '/',
+            expires: toEpoch(c[4] || ''),
+            httpOnly: c[6]?.trim() === '✓' || /^true|1$/i.test(c[6] || ''),
+            secure: c[7]?.trim() === '✓' || /^true|1$/i.test(c[7] || '') || sameSite === 'None',
+            sameSite,
+          });
+        }
+      } else {
+        for (const pair of raw.replace(/^cookie:\s*/i, '').split(/[;\r\n]+/)) {
+          const idx = pair.indexOf('=');
+          if (idx <= 0) continue;
+          const name = pair.slice(0, idx).trim();
+          const value = pair.slice(idx + 1).trim();
+          if (name) {
+            out.push({
+              name,
+              value,
+              domain: '.facebook.com',
+              path: '/',
+              secure: true,
+              httpOnly: ['xs', 'fr', 'datr', 'sb'].includes(name),
+              sameSite: 'None',
+            });
+          }
+        }
+      }
+      if (out.length === 0) {
+        setCookieError('Format cookies tidak dikenali untuk dikonversi.');
+        return;
+      }
+      setCookieText(JSON.stringify(out, null, 2));
+      setCookieError(null);
+    } catch {
+      setCookieError('Gagal memformat cookies ke JSON.');
+    }
+  };
+
   const handleDelete = async (acc: SocialAccountRow) => {
     setBusyId(acc.id);
     setErrorMsg(null);
@@ -454,20 +532,29 @@ export const FacebookAccountsView: React.FC<FacebookAccountsViewProps> = ({
             </div>
 
             <div className="space-y-2">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <label htmlFor="fb-cookies-input" className="text-xs font-medium text-slate-700">
                   Data Cookies (JSON / Netscape / DevTools TSV / Header)
                 </label>
-                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50">
-                  <Upload className="h-3.5 w-3.5" />
-                  Pilih File .json / .txt
-                  <input
-                    type="file"
-                    accept=".json,.txt,application/json,text/plain"
-                    onChange={handleCookieFileUpload}
-                    className="hidden"
-                  />
-                </label>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleFormatCookiesToJson}
+                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    Konversi ke JSON
+                  </button>
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50">
+                    <Upload className="h-3.5 w-3.5" />
+                    Pilih File .json / .txt
+                    <input
+                      type="file"
+                      accept=".json,.txt,application/json,text/plain"
+                      onChange={handleCookieFileUpload}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
               </div>
               <textarea
                 id="fb-cookies-input"

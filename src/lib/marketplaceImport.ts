@@ -1,25 +1,13 @@
 import * as XLSX from 'xlsx';
 import type { ProductRow, SocialAccountRow } from '../types/workspace';
+import {
+  ALL_ATTRIBUTE_KEYS,
+  FB_MARKETPLACE_CATEGORIES,
+  getAllCategorySchemas,
+  sanitizeAttributes,
+} from './marketplaceCategories';
 
-export const FB_MARKETPLACE_CATEGORIES = [
-  'Elektronik',
-  'Barang Rumah Tangga',
-  'Alat Kantor',
-  'Alat Musik',
-  'Pakaian',
-  'Hobi',
-  'Kendaraan',
-  'Peralatan Olahraga',
-  'Perlengkapan Renovasi Rumah',
-  'Taman & Outdoor',
-  'Mainan & Game',
-  'Keluarga',
-  'Kebutuhan Hewan Peliharaan',
-  'Hiburan',
-  'Iklan Baris',
-  'Barang Gratis',
-  'Lainnya',
-] as const;
+export { FB_MARKETPLACE_CATEGORIES };
 
 export type ConditionCode = ProductRow['condition'];
 
@@ -44,6 +32,7 @@ export interface ParsedBulkRow {
   kondisi: ConditionCode;
   deskripsi: string;
   lokasi: string;
+  attributes: Record<string, string>;
   targetAccountNames: string[];
   matchedAccounts: SocialAccountRow[];
   unmatchedAccountNames: string[];
@@ -53,6 +42,33 @@ export interface ParsedBulkRow {
   warnings: string[];
   errors: string[];
 }
+
+const ATTRIBUTE_HEADER_ALIASES: Record<string, string[]> = {
+  merek: ['merek', 'brand', 'make', 'merk'],
+  model: ['model', 'tipe', 'model_name'],
+  warna: ['warna', 'color'],
+  kapasitas_penyimpanan: ['kapasitas_penyimpanan', 'penyimpanan', 'storage', 'spesifikasi', 'ram_rom'],
+  ukuran: ['ukuran', 'size', 'dimensi'],
+  bahan: ['bahan', 'material'],
+  target_pengguna: ['target_pengguna', 'gender', 'untuk'],
+  platform: ['platform', 'format'],
+  jenis_kendaraan: ['jenis_kendaraan', 'vehicle_type', 'tipe_kendaraan'],
+  tahun: ['tahun', 'year'],
+  jarak_tempuh: ['jarak_tempuh', 'km', 'mileage', 'odometer'],
+  transmisi: ['transmisi', 'transmission'],
+  bahan_bakar: ['bahan_bakar', 'jenis_bahan_bakar', 'fuel_type', 'fuel'],
+  warna_eksterior: ['warna_eksterior', 'exterior_color'],
+  warna_interior: ['warna_interior', 'interior_color'],
+  kondisi_kendaraan: ['kondisi_kendaraan', 'vehicle_condition'],
+  tipe_iklan: ['tipe_iklan', 'tipe_penawaran', 'listing_type'],
+  jenis_properti: ['jenis_properti', 'property_type', 'tipe_properti'],
+  kamar_tidur: ['kamar_tidur', 'bedrooms', 'kt'],
+  kamar_mandi: ['kamar_mandi', 'bathrooms', 'km_mandi'],
+  luas_m2: ['luas_m2', 'luas', 'square_feet', 'luas_bangunan'],
+  perabotan: ['perabotan', 'furnished'],
+  ketersediaan: ['ketersediaan', 'availability', 'stok'],
+  tag_produk: ['tag_produk', 'tags', 'product_tags', 'tag'],
+};
 
 export function normalizeCondition(raw: unknown): ConditionCode {
   const s = String(raw ?? '').trim().toLowerCase();
@@ -72,18 +88,22 @@ export function normalizeCategory(raw: unknown): string {
   if (lower.includes('elektron') || lower.includes('komputer') || lower.includes('laptop') || lower.includes('hp') || lower.includes('handphone')) {
     return 'Elektronik';
   }
+  if (lower.includes('kendaraan') || lower.includes('motor') || lower.includes('mobil')) return 'Kendaraan';
+  if (lower.includes('properti') || lower.includes('sewa') || lower.includes('apartemen') || lower.includes('kos') || lower.includes('ruko') || lower.includes('tanah')) {
+    return 'Properti & Sewa';
+  }
   if (lower.includes('furnitur') || lower.includes('rumah') || lower.includes('perabot')) {
     return 'Barang Rumah Tangga';
   }
   if (lower.includes('kantor')) return 'Alat Kantor';
   if (lower.includes('musik')) return 'Alat Musik';
-  if (lower.includes('pakaian') || lower.includes('baju') || lower.includes('fashion')) return 'Pakaian';
-  if (lower.includes('kendaraan') || lower.includes('motor') || lower.includes('mobil')) return 'Kendaraan';
+  if (lower.includes('pakaian') || lower.includes('baju') || lower.includes('fashion') || lower.includes('sepatu')) return 'Pakaian';
   if (lower.includes('olahraga')) return 'Peralatan Olahraga';
   if (lower.includes('taman') || lower.includes('outdoor')) return 'Taman & Outdoor';
   if (lower.includes('mainan') || lower.includes('game')) return 'Mainan & Game';
   if (lower.includes('hewan')) return 'Kebutuhan Hewan Peliharaan';
   if (lower.includes('hobi') || lower.includes('kamera')) return 'Hobi';
+  if (lower.includes('gratis')) return 'Barang Gratis';
   return val;
 }
 
@@ -124,7 +144,6 @@ export function resolveImageInput(
   let raw = (rawInput || '').trim();
   if (!raw) return null;
 
-  // 1. Reference to Media_Base64 sheet: ref:<kode_gambar>
   if (raw.toLowerCase().startsWith('ref:')) {
     const key = raw.slice(4).trim().toLowerCase();
     const refEntry = mediaRefMap.get(key);
@@ -134,7 +153,6 @@ export function resolveImageInput(
       : `data:${refEntry.mimeType || detectMimeFromRawBase64(refEntry.base64)};base64,${refEntry.base64}`;
   }
 
-  // 2. Data URI Base64
   const dataUriMatch = raw.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,([\s\S]+)$/i);
   if (dataUriMatch) {
     return {
@@ -145,7 +163,6 @@ export function resolveImageInput(
     };
   }
 
-  // 3. Raw base64 image payload (without data: prefix)
   const compact = raw.replace(/\s+/g, '');
   if (
     compact.length > 64 &&
@@ -166,7 +183,6 @@ export function resolveImageInput(
     };
   }
 
-  // 4. Supabase Storage shorthand: supabase://bucket/path or bucket:bucket/path or product-images/...
   if (raw.startsWith('supabase://') || raw.startsWith('bucket:')) {
     const stripped = raw.replace(/^(supabase:\/\/|bucket:)/, '').replace(/^\/+/, '');
     const slashIdx = stripped.indexOf('/');
@@ -188,7 +204,6 @@ export function resolveImageInput(
     };
   }
 
-  // 5. Google Drive URL or gdrive:<id>
   const driveId = extractGoogleDriveId(raw);
   if (driveId) {
     return {
@@ -198,7 +213,6 @@ export function resolveImageInput(
     };
   }
 
-  // 6. Standard HTTP(S) URL (including Supabase public URL)
   if (/^https?:\/\//i.test(raw)) {
     return {
       kind: raw.includes('.supabase.co/storage/') ? 'supabase_url' : 'url',
@@ -229,13 +243,11 @@ export function parseScheduledDateTime(raw: unknown, nowMs = Date.now()): string
   }
 
   if (typeof raw === 'number' && Number.isFinite(raw) && raw > 25569) {
-    // Excel serial date (days since 1899-12-30 UTC)
     const utcMs = Math.round((raw - 25569) * 86400 * 1000);
     return new Date(utcMs).toISOString();
   }
 
   const text = String(raw).trim();
-  // Support DD/MM/YYYY HH:mm or DD-MM-YYYY HH:mm
   const dmy = text.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/);
   if (dmy) {
     const day = Number(dmy[1]);
@@ -248,7 +260,6 @@ export function parseScheduledDateTime(raw: unknown, nowMs = Date.now()): string
     if (Number.isFinite(dt.getTime())) return dt.toISOString();
   }
 
-  // Support YYYY-MM-DD HH:mm
   const normalized = /^\d{4}-\d{2}-\d{2}\s+\d{1,2}:\d{2}/.test(text)
     ? text.replace(/\s+/, 'T')
     : text;
@@ -264,7 +275,6 @@ export function computeHumanStaggerIso(baseIso: string, stepIndex: number, jedaM
   const baseMs = Date.parse(baseIso) || Date.now();
   if (stepIndex <= 0) return new Date(baseMs).toISOString();
   const gapMin = Math.max(1, jedaMenit || 5);
-  // Add +-12..40s human jitter per step so multi-account/multi-product schedules look natural
   const jitterMs = Math.round((Math.random() * 56 - 28) * 1000);
   return new Date(baseMs + stepIndex * gapMin * 60 * 1000 + jitterMs).toISOString();
 }
@@ -294,6 +304,33 @@ function getField(row: Record<string, unknown>, aliases: string[]): unknown {
   return '';
 }
 
+function extractAttributesFromRow(
+  row: Record<string, unknown>,
+  warnings: string[]
+): Record<string, string> {
+  const attrs: Record<string, string> = {};
+
+  const rawJsonSpec = getField(row, ['spesifikasi_json', 'atribut', 'attributes', 'spesifikasi']);
+  if (rawJsonSpec && String(rawJsonSpec).trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(String(rawJsonSpec)) as Record<string, unknown>;
+      Object.assign(attrs, sanitizeAttributes(parsed));
+    } catch {
+      warnings.push('Format spesifikasi_json tidak valid dan diabaikan.');
+    }
+  }
+
+  for (const key of ALL_ATTRIBUTE_KEYS) {
+    const aliases = ATTRIBUTE_HEADER_ALIASES[key] || [key];
+    const val = getField(row, aliases);
+    if (val !== undefined && String(val).trim() !== '') {
+      attrs[key] = String(val).trim();
+    }
+  }
+
+  return attrs;
+}
+
 export function parseMarketplaceSpreadsheetBuffer(
   buffer: ArrayBuffer,
   accounts: SocialAccountRow[]
@@ -304,7 +341,6 @@ export function parseMarketplaceSpreadsheetBuffer(
     throw new Error('File tidak memiliki sheet.');
   }
 
-  // Optional Media_Base64 sheet for long base64 chunks (>32,767 chars)
   const mediaRefMap = new Map<string, { mimeType?: string; base64: string }>();
   const mediaSheetName = sheetNames.find((n) => n.toLowerCase().includes('media'));
   if (mediaSheetName) {
@@ -330,8 +366,12 @@ export function parseMarketplaceSpreadsheetBuffer(
   }
 
   const productSheetName =
-    sheetNames.find((n) => !n.toLowerCase().includes('referensi') && !n.toLowerCase().includes('media')) ||
-    sheetNames[0];
+    sheetNames.find(
+      (n) =>
+        !n.toLowerCase().includes('referensi') &&
+        !n.toLowerCase().includes('media') &&
+        !n.toLowerCase().includes('field')
+    ) || sheetNames[0];
 
   const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(workbook.Sheets[productSheetName], {
     defval: '',
@@ -349,7 +389,6 @@ export function parseMarketplaceSpreadsheetBuffer(
     const rawHarga = getField(row, ['harga', 'price']);
     const rawAkun = String(getField(row, ['akun_fb', 'akun', 'account', 'accounts', 'target_akun'])).trim();
 
-    // Skip completely empty trailing rows
     if (!judul && !rawHarga && !rawAkun) return;
 
     const sku = String(getField(row, ['sku', 'kode_produk'])).trim();
@@ -363,7 +402,10 @@ export function parseMarketplaceSpreadsheetBuffer(
     const jedaRaw = Number(getField(row, ['jeda_menit', 'jeda', 'delay_minutes', 'interval_menit']) || 5);
     const jedaMenit = Number.isFinite(jedaRaw) && jedaRaw >= 0 ? jedaRaw : 5;
 
-    // Collect images from gambar_1..gambar_10 and/or gambar / images column
+    const warnings: string[] = [];
+    const errors: string[] = [];
+    const attributes = extractAttributesFromRow(row, warnings);
+
     const imageTokens: string[] = [];
     const multiImgCell = String(getField(row, ['gambar', 'images', 'foto', 'image_urls'])).trim();
     if (multiImgCell) {
@@ -377,8 +419,6 @@ export function parseMarketplaceSpreadsheetBuffer(
     }
 
     const images: ParsedImageSource[] = [];
-    const warnings: string[] = [];
-    const errors: string[] = [];
 
     for (const tok of imageTokens) {
       const resolved = resolveImageInput(tok, mediaRefMap);
@@ -391,7 +431,7 @@ export function parseMarketplaceSpreadsheetBuffer(
 
     if (!judul) errors.push('Judul produk wajib diisi.');
     if (judul.length > 100) warnings.push('Judul >100 karakter akan dipotong otomatis di Facebook.');
-    if (harga <= 0) warnings.push('Harga 0 (gratis).');
+    if (harga <= 0 && kategori !== 'Barang Gratis') warnings.push('Harga 0 (gratis).');
 
     let targetAccountNames: string[] = [];
     let matchedAccounts: SocialAccountRow[] = [];
@@ -438,6 +478,7 @@ export function parseMarketplaceSpreadsheetBuffer(
       kondisi,
       deskripsi,
       lokasi,
+      attributes,
       targetAccountNames,
       matchedAccounts,
       unmatchedAccountNames,
@@ -463,47 +504,77 @@ export function downloadMarketplaceTemplateXlsx(accounts: SocialAccountRow[]): v
 
   const productRows = [
     {
-      sku: 'PRD-001',
-      judul: 'Kursi Kerja Ergonomis Mesh Hitam',
-      harga: 850000,
-      kategori: 'Barang Rumah Tangga',
-      kondisi: 'new',
-      deskripsi: 'Kondisi baru, sandaran jaring adem, hidrolik lancar, siap kirim area kota.',
+      sku: 'PRD-ELK-01',
+      judul: 'Laptop Lenovo ThinkPad X1 Carbon Gen 10',
+      harga: 11500000,
+      kategori: 'Elektronik',
+      kondisi: 'like_new',
+      deskripsi: 'Core i7 Gen 12, mulus terawat, baterai awet.',
       lokasi: sampleLocation,
       akun_fb: sampleAccount,
       jadwal_upload: sampleSchedule,
       jeda_menit: 10,
-      gambar_1: 'ref:img_kursi_1',
+      merek: 'Lenovo',
+      model: 'ThinkPad X1 Carbon',
+      warna: 'Hitam',
+      kapasitas_penyimpanan: 'RAM 16GB / SSD 512GB',
+      ukuran: '',
+      bahan: '',
+      jenis_kendaraan: '',
+      tahun: '',
+      jarak_tempuh: '',
+      transmisi: '',
+      bahan_bakar: '',
+      kamar_tidur: '',
+      kamar_mandi: '',
+      luas_m2: '',
+      ketersediaan: 'Tersedia sebagai satuan',
+      tag_produk: 'laptop, thinkpad, lenovo',
+      spesifikasi_json: '',
+      gambar_1: 'ref:img_contoh_1',
       gambar_2: 'https://drive.google.com/file/d/FILE_ID_OPSIONAL/view',
       gambar_3: 'supabase://product-images/contoh-foto.jpg',
-      gambar_4: '',
-      gambar_5: '',
+    },
+    {
+      sku: 'PRD-KND-01',
+      judul: 'Honda Brio RS CVT 2022 Putih Mulus',
+      harga: 178000000,
+      kategori: 'Kendaraan',
+      kondisi: 'used_good',
+      deskripsi: 'KM rendah, pajak hidup, servis rutin dealer resmi.',
+      lokasi: sampleLocation,
+      akun_fb: sampleAccount,
+      jadwal_upload: sampleSchedule,
+      jeda_menit: 15,
+      merek: 'Honda',
+      model: 'Brio RS',
+      warna: '',
+      kapasitas_penyimpanan: '',
+      ukuran: '',
+      bahan: '',
+      jenis_kendaraan: 'Mobil / Truk',
+      tahun: 2022,
+      jarak_tempuh: 24000,
+      transmisi: 'Otomatis',
+      bahan_bakar: 'Bensin',
+      kamar_tidur: '',
+      kamar_mandi: '',
+      luas_m2: '',
+      ketersediaan: '',
+      tag_produk: 'honda brio, mobil bekas',
+      spesifikasi_json: '{"warna_eksterior":"Putih","kondisi_kendaraan":"Sangat Baik"}',
+      gambar_1: 'supabase://product-images/contoh-mobil.jpg',
+      gambar_2: '',
+      gambar_3: '',
     },
   ];
 
   const wsProducts = XLSX.utils.json_to_sheet(productRows);
-  wsProducts['!cols'] = [
-    { wch: 12 },
-    { wch: 36 },
-    { wch: 12 },
-    { wch: 24 },
-    { wch: 14 },
-    { wch: 44 },
-    { wch: 18 },
-    { wch: 22 },
-    { wch: 20 },
-    { wch: 12 },
-    { wch: 28 },
-    { wch: 28 },
-    { wch: 28 },
-    { wch: 18 },
-    { wch: 18 },
-  ];
   XLSX.utils.book_append_sheet(wb, wsProducts, 'Produk');
 
   const mediaRows = [
     {
-      kode_gambar: 'img_kursi_1',
+      kode_gambar: 'img_contoh_1',
       mime_type: 'image/jpeg',
       part_1: '',
       part_2: '',
@@ -513,16 +584,19 @@ export function downloadMarketplaceTemplateXlsx(accounts: SocialAccountRow[]): v
     },
   ];
   const wsMedia = XLSX.utils.json_to_sheet(mediaRows);
-  wsMedia['!cols'] = [
-    { wch: 18 },
-    { wch: 16 },
-    { wch: 32 },
-    { wch: 32 },
-    { wch: 32 },
-    { wch: 32 },
-    { wch: 32 },
-  ];
   XLSX.utils.book_append_sheet(wb, wsMedia, 'Media_Base64');
+
+  const fieldRows = getAllCategorySchemas().map((schema) => ({
+    kategori_fb: schema.category,
+    rute_fb: schema.fbCreatePath,
+    pakai_kondisi_umum: schema.supportsCondition ? 'ya' : 'tidak',
+    kolom_spesifik: schema.fields
+      .map((f) => `${f.key}${f.requiredOnFb ? '*' : ''}${f.options ? ` (${f.options.join('|')})` : ''}`)
+      .join(', '),
+  }));
+  const wsFields = XLSX.utils.json_to_sheet(fieldRows);
+  wsFields['!cols'] = [{ wch: 28 }, { wch: 26 }, { wch: 18 }, { wch: 76 }];
+  XLSX.utils.book_append_sheet(wb, wsFields, 'Field_Kategori');
 
   const maxLen = Math.max(FB_MARKETPLACE_CATEGORIES.length, accounts.length, 4);
   const conditions = ['new', 'like_new', 'used_good', 'used_fair'];

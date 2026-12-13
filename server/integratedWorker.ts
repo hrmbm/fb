@@ -24,6 +24,11 @@ import {
   humanTypeLocator,
   STEALTH_INIT_SCRIPT,
 } from './humanize.js';
+import {
+  COMMON_MARKETPLACE_FIELDS,
+  getCategorySchema,
+  sanitizeAttributes,
+} from '../src/lib/marketplaceCategories.js';
 
 const DEFAULT_PUBLIC_SUPABASE_URL = 'https://nrovjpkiuwpvimfbaooh.supabase.co';
 const DEFAULT_PUBLIC_SUPABASE_ANON_KEY =
@@ -517,11 +522,17 @@ async function runPublishJob(db: SupabaseClient, jobId: string): Promise<void> {
     const imageUrls = (images || []).map((img: { storage_url: string }) => img.storage_url);
     const localPhotoPaths = await downloadImagesToTemp(imageUrls, tempDir);
 
+    const categorySchema = getCategorySchema(product.category_name);
+    const mergedAttributes = {
+      ...sanitizeAttributes((product.attributes as Record<string, unknown>) || {}),
+      ...sanitizeAttributes((listing?.attributes as Record<string, unknown>) || {}),
+    };
+
     await withAccountLock(job.account_id, async (context) => {
       const page = context.pages()[0] || (await context.newPage());
       await page.bringToFront();
 
-      await page.goto('https://www.facebook.com/marketplace/create/item', {
+      await page.goto(`https://www.facebook.com${categorySchema.fbCreatePath}`, {
         waitUntil: 'domcontentloaded',
         timeout: 60000,
       });
@@ -560,7 +571,7 @@ async function runPublishJob(db: SupabaseClient, jobId: string): Promise<void> {
 
       await updateJob(
         { status: 'filling_form', progress_step: 'Sedang Mengisi Form' },
-        { status: 'uploading', worker_status_detail: 'Mengunggah foto & mengisi formulir...' }
+        { status: 'uploading', worker_status_detail: `Mengunggah foto & mengisi form ${categorySchema.category}...` }
       );
 
       if (localPhotoPaths.length > 0) {
@@ -576,44 +587,80 @@ async function runPublishJob(db: SupabaseClient, jobId: string): Promise<void> {
       const descriptionText = String(listing?.description || product.description || '');
       const locationText = String(listing?.location || product.location || '').trim();
 
-      await fillFirstVisible(
-        page,
-        ['input[aria-label*="Title" i]', 'input[aria-label*="Judul" i]', 'label:has-text("Title") input', 'label:has-text("Judul") input'],
-        titleText
-      );
-      await humanPause(page, 400, 900);
+      if (categorySchema.fbCreatePath === '/marketplace/create/item') {
+        await fillFirstVisible(
+          page,
+          ['input[aria-label*="Title" i]', 'input[aria-label*="Judul" i]', 'label:has-text("Title") input', 'label:has-text("Judul") input'],
+          titleText
+        );
+        await humanPause(page, 380, 820);
+      }
 
       await fillFirstVisible(
         page,
         ['input[aria-label*="Price" i]', 'input[aria-label*="Harga" i]', 'label:has-text("Price") input', 'label:has-text("Harga") input'],
         priceText
       );
-      await humanPause(page, 450, 950);
+      await humanPause(page, 400, 850);
 
-      await humanScroll(page, humanBetween(160, 300));
+      await humanScroll(page, humanBetween(140, 260));
 
-      await selectDropdownOption(
-        page,
-        ['[aria-label*="Category" i]', '[aria-label*="Kategori" i]', 'label:has-text("Category")', 'label:has-text("Kategori")'],
-        [product.category_name || 'Lainnya', 'Elektronik', 'Barang Rumah Tangga', 'Lainnya', 'Miscellaneous']
-      );
-      await humanPause(page, 450, 950);
+      if (categorySchema.fbCreatePath === '/marketplace/create/item') {
+        await selectDropdownOption(
+          page,
+          ['[aria-label*="Category" i]', '[aria-label*="Kategori" i]', 'label:has-text("Category")', 'label:has-text("Kategori")'],
+          [product.category_name || 'Lainnya', 'Elektronik', 'Barang Rumah Tangga', 'Lainnya', 'Miscellaneous']
+        );
+        await humanPause(page, 450, 950);
+      }
 
-      await selectDropdownOption(
-        page,
-        ['[aria-label*="Condition" i]', '[aria-label*="Kondisi" i]', 'label:has-text("Condition")', 'label:has-text("Kondisi")'],
-        CONDITION_LABELS[product.condition] || CONDITION_LABELS.new
-      );
-      await humanPause(page, 500, 1050);
+      if (categorySchema.supportsCondition) {
+        await selectDropdownOption(
+          page,
+          ['[aria-label*="Condition" i]', '[aria-label*="Kondisi" i]', 'label:has-text("Condition")', 'label:has-text("Kondisi")'],
+          CONDITION_LABELS[product.condition] || CONDITION_LABELS.new
+        );
+        await humanPause(page, 450, 950);
+      }
 
-      await humanScroll(page, humanBetween(180, 340));
+      // Dynamic category-specific & optional common FB fields
+      for (const fieldDef of [...categorySchema.fields, ...COMMON_MARKETPLACE_FIELDS]) {
+        const attrValue = mergedAttributes[fieldDef.key];
+        if (!attrValue) continue;
+
+        if (fieldDef.type === 'select') {
+          const triggerSels = fieldDef.fbLabels.flatMap((lbl) => [
+            `[aria-label*="${lbl}" i]`,
+            `label:has-text("${lbl}")`,
+          ]);
+          await selectDropdownOption(page, triggerSels, [attrValue]);
+        } else {
+          const inputSels = fieldDef.fbLabels.flatMap((lbl) => [
+            `input[aria-label*="${lbl}" i]`,
+            `label:has-text("${lbl}") input`,
+            `textarea[aria-label*="${lbl}" i]`,
+          ]);
+          await fillFirstVisible(page, inputSels, attrValue);
+        }
+        await humanPause(page, 320, 720);
+      }
+
+      if (product.sku) {
+        await fillFirstVisible(
+          page,
+          ['input[aria-label*="SKU" i]', 'label:has-text("SKU") input'],
+          String(product.sku)
+        );
+      }
+
+      await humanScroll(page, humanBetween(180, 320));
 
       await fillFirstVisible(
         page,
         ['textarea[aria-label*="Description" i]', 'textarea[aria-label*="Keterangan" i]', 'textarea[aria-label*="Deskripsi" i]', 'label:has-text("Description") textarea'],
         descriptionText
       );
-      await humanPause(page, 500, 1100);
+      await humanPause(page, 500, 1050);
 
       if (locationText) {
         const locFilled = await fillFirstVisible(

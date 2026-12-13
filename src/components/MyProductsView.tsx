@@ -13,6 +13,11 @@ import {
 import { supabase } from '../lib/supabase';
 import { formatCurrency } from '../lib/domain';
 import {
+  COMMON_MARKETPLACE_FIELDS,
+  getCategorySchema,
+  sanitizeAttributes,
+} from '../lib/marketplaceCategories';
+import {
   computeHumanStaggerIso,
   downloadMarketplaceTemplateXlsx,
   FB_MARKETPLACE_CATEGORIES,
@@ -66,6 +71,7 @@ export const MyProductsView: React.FC<MyProductsViewProps> = ({
   const [category, setCategory] = useState<string>(CATEGORY_OPTIONS[0]);
   const [location, setLocation] = useState('');
   const [description, setDescription] = useState('');
+  const [attributes, setAttributes] = useState<Record<string, string>>({});
   const [imageUrls, setImageUrls] = useState<string[]>([]);
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -79,6 +85,8 @@ export const MyProductsView: React.FC<MyProductsViewProps> = ({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'error' | 'info'; text: string } | null>(null);
 
+  const activeCategorySchema = getCategorySchema(category);
+
   const openCreateModal = () => {
     setEditingProduct(null);
     setName('');
@@ -87,6 +95,7 @@ export const MyProductsView: React.FC<MyProductsViewProps> = ({
     setCategory(CATEGORY_OPTIONS[0]);
     setLocation(accounts[0]?.location || '');
     setDescription('');
+    setAttributes({});
     setImageUrls([]);
     setFeedback(null);
     setShowModal(true);
@@ -100,6 +109,7 @@ export const MyProductsView: React.FC<MyProductsViewProps> = ({
     setCategory(prod.category_name || CATEGORY_OPTIONS[0]);
     setLocation(prod.location || '');
     setDescription(prod.description || '');
+    setAttributes(sanitizeAttributes(prod.attributes || {}));
     setImageUrls(
       productImages
         .filter((img) => img.product_id === prod.id)
@@ -107,6 +117,10 @@ export const MyProductsView: React.FC<MyProductsViewProps> = ({
     );
     setFeedback(null);
     setShowModal(true);
+  };
+
+  const updateAttr = (key: string, val: string) => {
+    setAttributes((prev) => ({ ...prev, [key]: val }));
   };
 
   const handleUploadPhotos = async (files: FileList | null) => {
@@ -146,6 +160,7 @@ export const MyProductsView: React.FC<MyProductsViewProps> = ({
     setFeedback(null);
     try {
       const numericPrice = Math.max(0, Number(price || 0));
+      const cleanAttributes = sanitizeAttributes(attributes);
       const payload = {
         owner_id: userId,
         sku: editingProduct?.sku || `PRD-${Date.now().toString(36).toUpperCase()}`,
@@ -157,6 +172,7 @@ export const MyProductsView: React.FC<MyProductsViewProps> = ({
         condition,
         quantity: 1,
         location: location.trim(),
+        attributes: cleanAttributes,
         status: 'active' as const,
       };
 
@@ -243,6 +259,7 @@ export const MyProductsView: React.FC<MyProductsViewProps> = ({
             price: prod.price,
             currency: prod.currency || 'IDR',
             location: prod.location || account.location || '',
+            attributes: prod.attributes || {},
             publishing_mode: 'human_assisted',
             status: 'queued',
             metric_source: 'manually_recorded',
@@ -375,8 +392,12 @@ export const MyProductsView: React.FC<MyProductsViewProps> = ({
           {products.map((prod) => {
             const imgs = productImages.filter((img) => img.product_id === prod.id);
             const primaryImg = imgs.find((i) => i.is_primary) || imgs[0];
+            const schema = getCategorySchema(prod.category_name);
             const conditionLabel =
               CONDITION_OPTIONS.find((c) => c.value === prod.condition)?.label || prod.condition;
+            const attrEntries = Object.entries(prod.attributes || {}).filter(
+              ([k, v]) => Boolean(v) && k !== 'ketersediaan'
+            );
 
             return (
               <div
@@ -406,8 +427,12 @@ export const MyProductsView: React.FC<MyProductsViewProps> = ({
                       {formatCurrency(prod.price, prod.currency)}
                     </div>
                     <div className="flex flex-wrap items-center gap-x-2 text-xs text-slate-500">
-                      <span>{conditionLabel}</span>
-                      <span aria-hidden="true">·</span>
+                      {schema.supportsCondition && (
+                        <>
+                          <span>{conditionLabel}</span>
+                          <span aria-hidden="true">·</span>
+                        </>
+                      )}
                       <span>{prod.category_name}</span>
                       {prod.location && (
                         <>
@@ -416,6 +441,14 @@ export const MyProductsView: React.FC<MyProductsViewProps> = ({
                         </>
                       )}
                     </div>
+                    {attrEntries.length > 0 && (
+                      <div className="text-[11px] text-slate-500 truncate">
+                        {attrEntries
+                          .slice(0, 4)
+                          .map(([, val]) => val)
+                          .join(' · ')}
+                      </div>
+                    )}
                   </div>
 
                   <div className="space-y-2 border-t border-slate-100 pt-3">
@@ -498,7 +531,6 @@ export const MyProductsView: React.FC<MyProductsViewProps> = ({
               </button>
             </div>
 
-            {/* Upload Foto */}
             <div className="space-y-2">
               <label className="block text-xs font-medium text-slate-700">Foto Produk</label>
               <label className="flex cursor-pointer items-center justify-center gap-2 rounded-lg border border-dashed border-slate-300 bg-slate-50 px-4 py-4 text-xs font-medium text-slate-700 hover:bg-slate-100">
@@ -550,44 +582,8 @@ export const MyProductsView: React.FC<MyProductsViewProps> = ({
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
-                <label htmlFor="prod-price" className="block text-xs font-medium text-slate-700">
-                  Harga (Rp)
-                </label>
-                <input
-                  id="prod-price"
-                  type="number"
-                  min={0}
-                  required
-                  value={price}
-                  onChange={(e) => setPrice(e.target.value)}
-                  placeholder="1500000"
-                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:border-slate-900 focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label htmlFor="prod-condition" className="block text-xs font-medium text-slate-700">
-                  Kondisi
-                </label>
-                <select
-                  id="prod-condition"
-                  value={condition}
-                  onChange={(e) => setCondition(e.target.value as ProductRow['condition'])}
-                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
-                >
-                  {CONDITION_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div>
                 <label htmlFor="prod-category" className="block text-xs font-medium text-slate-700">
-                  Kategori
+                  Kategori Facebook
                 </label>
                 <select
                   id="prod-category"
@@ -604,6 +600,44 @@ export const MyProductsView: React.FC<MyProductsViewProps> = ({
               </div>
 
               <div>
+                <label htmlFor="prod-price" className="block text-xs font-medium text-slate-700">
+                  Harga (Rp)
+                </label>
+                <input
+                  id="prod-price"
+                  type="number"
+                  min={0}
+                  required
+                  value={price}
+                  onChange={(e) => setPrice(e.target.value)}
+                  placeholder="1500000"
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:border-slate-900 focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              {activeCategorySchema.supportsCondition && (
+                <div>
+                  <label htmlFor="prod-condition" className="block text-xs font-medium text-slate-700">
+                    Kondisi
+                  </label>
+                  <select
+                    id="prod-condition"
+                    value={condition}
+                    onChange={(e) => setCondition(e.target.value as ProductRow['condition'])}
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
+                  >
+                    {CONDITION_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div className={activeCategorySchema.supportsCondition ? '' : 'sm:col-span-2'}>
                 <label htmlFor="prod-location" className="block text-xs font-medium text-slate-700">
                   Lokasi Jualan
                 </label>
@@ -612,10 +646,93 @@ export const MyProductsView: React.FC<MyProductsViewProps> = ({
                   type="text"
                   value={location}
                   onChange={(e) => setLocation(e.target.value)}
-                  placeholder="Contoh: Jakarta Selatan"
+                  placeholder="Contoh: Sidoarjo"
                   className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-slate-900 focus:outline-none"
                 />
               </div>
+            </div>
+
+            {/* Field Spesifik Kategori FB Marketplace */}
+            {activeCategorySchema.fields.length > 0 && (
+              <div className="space-y-3 rounded-lg border border-slate-200 bg-slate-50/70 p-3.5">
+                <div className="text-xs font-semibold text-slate-800">
+                  Detail {activeCategorySchema.category}
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  {activeCategorySchema.fields.map((field) => (
+                    <div key={field.key}>
+                      <label
+                        htmlFor={`attr-${field.key}`}
+                        className="block text-xs font-medium text-slate-700"
+                      >
+                        {field.label}
+                      </label>
+                      {field.type === 'select' && field.options ? (
+                        <select
+                          id={`attr-${field.key}`}
+                          value={attributes[field.key] || ''}
+                          onChange={(e) => updateAttr(field.key, e.target.value)}
+                          className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs focus:border-slate-900 focus:outline-none"
+                        >
+                          <option value="">Pilih...</option>
+                          {field.options.map((opt) => (
+                            <option key={opt} value={opt}>
+                              {opt}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <input
+                          id={`attr-${field.key}`}
+                          type={field.type === 'number' ? 'number' : 'text'}
+                          value={attributes[field.key] || ''}
+                          onChange={(e) => updateAttr(field.key, e.target.value)}
+                          placeholder={field.placeholder || ''}
+                          className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs focus:border-slate-900 focus:outline-none"
+                        />
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Ketersediaan & Tag Produk */}
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              {COMMON_MARKETPLACE_FIELDS.map((field) => (
+                <div key={field.key}>
+                  <label
+                    htmlFor={`attr-common-${field.key}`}
+                    className="block text-xs font-medium text-slate-700"
+                  >
+                    {field.label}
+                  </label>
+                  {field.type === 'select' && field.options ? (
+                    <select
+                      id={`attr-common-${field.key}`}
+                      value={attributes[field.key] || ''}
+                      onChange={(e) => updateAttr(field.key, e.target.value)}
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs focus:border-slate-900 focus:outline-none"
+                    >
+                      <option value="">Default FB</option>
+                      {field.options.map((opt) => (
+                        <option key={opt} value={opt}>
+                          {opt}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      id={`attr-common-${field.key}`}
+                      type="text"
+                      value={attributes[field.key] || ''}
+                      onChange={(e) => updateAttr(field.key, e.target.value)}
+                      placeholder={field.placeholder || ''}
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs focus:border-slate-900 focus:outline-none"
+                    />
+                  )}
+                </div>
+              ))}
             </div>
 
             <div>

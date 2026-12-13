@@ -1,43 +1,33 @@
 # OMNI MARKETPLACE — RENCANA ARSITEKTUR & IMPLEMENTASI
 
 ## Tujuan Utama
-Menyediakan dashboard operasional Facebook Marketplace yang bersih tanpa panduan bertele-tele, siap untuk upload massal terjadwal lintas akun via XLS/XLSX/CSV, humanifikasi penuh seluruh interaksi browser Facebook, serta build GitHub Pages yang stabil:
+Menyediakan dashboard operasional Facebook Marketplace yang bersih tanpa panduan bertele-tele, selalu ter-update otomatis baik versi PWA maupun dashboard web, mendukung penuh field dinamis tiap kategori Facebook Marketplace saat upload tunggal maupun upload massal XLS/XLSX/CSV terjadwal lintas akun, serta berjalan dengan humanifikasi browser lengkap:
 
-1. **4 Menu Utama & UI Clean**:
-   - **Akun Facebook**: Daftar akun FB dengan status sesi nyata (`Terhubung` / `Perlu Login` / `Butuh Verifikasi`), tombol **Buka Browser & Login FB** (layar browser remote ringan bebas kedip), dan **Login via Cookies** (mendukung JSON Cookie-Editor, Netscape `cookies.txt`, Chrome DevTools TSV copy-paste, serta Cookie header `c_user=...; xs=...`).
-   - **Produk Saya**: CRUD produk asli, tombol **Template XLS**, tombol **Import XLS**, dan modal upload multi-akun dengan penjadwalan serta jeda antar akun.
-   - **Antrean & Status Upload**: Progres upload real-time (`Terjadwal` / `Menunggu` → `Jeda Natural Anti-Spam` → `Membuka Halaman FB Marketplace` → `Sedang Mengisi Form` → `Butuh Verifikasi CAPTCHA` / `Butuh Login Ulang` / `Tayang di FB`) + tombol **Jalankan Antrean** untuk job yang jatuh tempo.
-   - **Pesan Masuk (Live)**: Kotak masuk chat FB real-time berbasis Supabase Realtime dan pengiriman balasan langsung ke Messenger pembeli.
+1. **GitHub Pages Stabil & Auto-Update PWA + Dashboard**:
+   - Workflow `.github/workflows/deploy-pages.yml` diperbaiki agar tidak gagal saat `package-lock.json` belum ada (menghapus `cache: "npm"` dan fallback otomatis `npm ci` → `npm install --no-audit --no-fund`) serta memverifikasi `dist/index.html` tidak mengandung `/src/main.tsx` sebelum upload artifact Pages.
+   - `index.html` memakai `%BASE_URL%` untuk ikon (`apple-touch-icon.png`, `icon.svg`), sedangkan `vite.config.ts` mengaktifkan `base`, `dist/404.html`, `dist/.nojekyll`, dan `dist/version.json`.
+   - Auto-update otomatis tanpa reload berulang (`src/lib/pwaAutoUpdate.ts` + Workbox `skipWaiting: true`, `clientsClaim: true`, `cleanupOutdatedCaches: true`): memeriksa pembaruan Service Worker & `version.json` saat app aktif/online/berkala, lalu me-reload halaman secara aman begitu versi baru siap.
 
-2. **Riset Langsung Facebook Marketplace (Acuan Upload Massal & Template XLS)**:
-   - Hasil penelusuran langsung Facebook Marketplace (`id_ID`):
-     - **Kategori Utama FB Marketplace**: `Elektronik`, `Barang Rumah Tangga`, `Alat Kantor`, `Alat Musik`, `Pakaian`, `Hobi`, `Kendaraan`, `Peralatan Olahraga`, `Perlengkapan Renovasi Rumah`, `Taman & Outdoor`, `Mainan & Game`, `Keluarga`, `Kebutuhan Hewan Peliharaan`, `Hiburan`, `Iklan Baris`, `Barang Gratis`, `Lainnya`.
-     - **Kondisi Valid**: `new` (`Baru`), `like_new` (`Bekas - Seperti Baru`), `used_good` (`Bekas - Baik`), `used_fair` (`Bekas - Cukup`).
-     - **Batasan Penting**: Judul maksimal 100 karakter; lokasi wajib dipilih dari saran dropdown autocomplete FB; foto diunggah lewat `input[type="file"]`; upload beruntun di akun yang sama butuh cooldown natural agar tidak memicu checkpoint/spam flag.
+2. **Field Dinamis Tiap Kategori Facebook Marketplace (`src/lib/marketplaceCategories.ts`, Migrasi `005_category_attributes.sql`)**:
+   - Penambahan kolom `attributes JSONB` di tabel `products` dan `listings`.
+   - Pemetaan skema field nyata per kategori Facebook Marketplace (`id_ID`), termasuk rute khusus FB:
+     - `/marketplace/create/vehicle` (**Kendaraan**): `jenis_kendaraan`, `tahun`, `merek`, `model`, `jarak_tempuh`, `transmisi`, `bahan_bakar`, `warna_eksterior`, `warna_interior`, `kondisi_kendaraan` (tanpa dropdown Kondisi umum).
+     - `/marketplace/create/rental` (**Properti & Sewa**): `tipe_iklan`, `jenis_properti`, `kamar_tidur`, `kamar_mandi`, `luas_m2`, `perabotan`.
+     - `/marketplace/create/item` (**Elektronik**, **Pakaian**, **Barang Rumah Tangga**, **Alat Kantor**, **Alat Musik**, **Hobi**, **Peralatan Olahraga**, **Perlengkapan Renovasi Rumah**, **Taman & Outdoor**, **Mainan & Game**, **Keluarga**, **Kebutuhan Hewan Peliharaan**, **Hiburan**, **Iklan Baris**, **Barang Gratis**, **Lainnya**): field dinamis seperti `merek`, `model`, `warna`, `kapasitas_penyimpanan`, `ukuran`, `bahan`, `target_pengguna`, `platform`, plus `ketersediaan` & `tag_produk`.
+   - Worker (`server/integratedWorker.ts` & `worker/src/marketplaceUploader.ts`) mengarahkan browser ke rute FB yang sesuai dan mengisi seluruh field dinamis + SKU secara terhumanisasi.
 
 3. **Upload Massal & Terjadwal XLS/XLSX/CSV (`src/lib/marketplaceImport.ts`, `src/components/BulkXlsModal.tsx`)**:
-   - **Template `.xlsx` 3 Sheet** (`Produk`, `Media_Base64`, `Referensi`) yang ramah untuk diisi manual maupun oleh agen AI lokal:
-     - Mendukung multi-akun di kolom `akun_fb` (`Heesyam, Akun2` atau `ALL`), kolom `jadwal_upload`, dan `jeda_menit` (stagger otomatis + jitter acak).
-     - Pemetaan gambar fleksibel:
-       - **Supabase Storage Bucket** (`supabase://product-images/...` atau URL publik Supabase).
-       - **Google Drive** (`https://drive.google.com/file/d/...` atau `gdrive:<id>`) dinormalisasi otomatis ke tautan unduhan langsung.
-       - **Base64 / Data URI**: bisa langsung di sel (`data:image/...;base64,...` atau raw Base64, cocok di CSV atau gambar kecil) maupun lewat sheet `Media_Base64` (`ref:<kode_gambar>` dengan `part_1..part_5`) untuk menembus batas 32.767 karakter per sel Excel, lalu diunggah otomatis ke bucket `product-images`.
+   - Template `.xlsx` 4 sheet (`Produk`, `Media_Base64`, `Field_Kategori`, `Referensi`) sehingga agen AI lokal maupun operator dapat melihat daftar field spesifik tiap kategori secara langsung.
+   - Mendukung kolom atribut eksplisit (`merek`, `model`, `tahun`, `transmisi`, `ukuran`, dll.) maupun `spesifikasi_json` dalam satu sel, target multi-akun (`akun_fb`), jadwal + jeda natural (`jadwal_upload`, `jeda_menit`), serta pemetaan gambar via Supabase Storage Bucket, Google Drive, maupun Base64 (`ref:<kode_gambar>` atau inline).
 
-4. **Humanifikasi Proses Browser Facebook (`server/humanize.ts`, `server/integratedWorker.ts`)**:
-   - Profil browser desktop natural (`id-ID`, `Asia/Jakarta`, User-Agent Chrome desktop, stealth init script menyembunyikan `navigator.webdriver`).
-   - Distribusi jeda Gaussian (`humanBetween`, `humanPause`), scroll halus bertahap (`humanScroll`), pergerakan kursor bertahap ke titik interior acak elemen + durasi tekan klik (`humanClickLocator`), ketikan huruf-per-huruf dengan ritme manusia (`humanTypeLocator`), serta cooldown acak 45–85 detik antar upload beruntun di akun yang sama.
-
-5. **Perbaikan GitHub Pages White Page**:
-   - Menghapus workflow bentrok `.github/workflows/jekyll-gh-pages.yml` yang menimpa hasil build Vite dengan `index.html` mentah.
-   - Menambahkan `public/.nojekyll`, `RootErrorBoundary` di `src/main.tsx`, dan konfigurasi `workbox.maximumFileSizeToCacheInBytes` di `vite.config.ts`.
+4. **Keamanan Cookies & Konverter JSON (`src/components/FacebookAccountsView.tsx`, `server/cookieVault.ts`)**:
+   - Tombol **Konversi ke JSON** langsung di sisi klien pada modal *Login via Cookies* agar format tabel Chrome DevTools TSV / Header dapat diubah menjadi JSON rapi secara lokal sebelum diimpor sendiri oleh pengguna.
 
 ---
 
 ## Rencana & Tahapan Kerja
 
-- [x] **Tahap 1 — Migrasi & Normalisasi Lingkungan Node.js**: Sinkronisasi `tsconfig.json`, `.env.example`, penghapusan `bun.lock`, serta konfigurasi host proxy Vite.
-- [x] **Tahap 2 — Perbaikan GitHub Pages White Page**: Hapus `.github/workflows/jekyll-gh-pages.yml`, tambah `public/.nojekyll`, tambah `RootErrorBoundary`, dan uji build `VITE_BASE_PATH=/fb/`.
-- [x] **Tahap 3 — Dukungan Chrome DevTools TSV Cookies & Penelusuran Facebook**: Upgrade `server/cookieVault.ts` + unit test, instalasi Playwright Chromium, penelusuran kategori & struktur form FB Marketplace, dan pengujian cookies `Heesyam`.
-- [x] **Tahap 4 — Mesin Humanifikasi Browser Facebook**: Implementasi `server/humanize.ts` dan integrasi menyeluruh ke `server/integratedWorker.ts` (publish, cooldown per akun, inbox sync, dan balas chat).
-- [x] **Tahap 5 — Upload Massal & Terjadwal XLS + Template + Peta Gambar (Bucket/Drive/Base64) + Clean UI**: Implementasi `marketplaceImport.ts`, `BulkXlsModal.tsx`, pembaruan `MyProductsView.tsx` & `UploadQueueView.tsx`, serta penghapusan panduan yang tidak perlu di UI.
-- [x] **Tahap 6 — Verifikasi Nyata End-to-End (`aboremosdra@gmail.com`)**: Uji unit (15 test), uji render GitHub Pages `/fb/`, serta uji nyata login dashboard, import cookies `Heesyam`, download template `.xlsx`, import `.xlsx` dengan gambar Base64 → bucket `product-images` → antrean terjadwal Supabase.
+- [x] **Tahap 1 — Migrasi & Perbaikan GitHub Pages + Auto-Update**: Sinkronisasi workflow `deploy-pages.yml`, `%BASE_URL%`, `.nojekyll`, `404.html`, `version.json`, serta `setupAutoUpdate()` di `src/main.tsx`.
+- [x] **Tahap 2 — Skema Field Dinamis Tiap Kategori & Migrasi DB `005`**: Buat `marketplaceCategories.ts` + kolom `attributes JSONB` di `products` & `listings` Supabase.
+- [x] **Tahap 3 — Pembaruan UI Clean, Template 4-Sheet XLS, & Worker Multi-Rute**: Form produk dinamis, importer & template `Field_Kategori`, worker `/item` / `/vehicle` / `/rental`, dan tombol `Konversi ke JSON` pada modal cookies.
+- [x] **Tahap 4 — Verifikasi Nyata End-to-End (`aboremosdra@gmail.com`)**: Uji 17 unit test, uji render GitHub Pages `/fb/` + `version.json` + SPA fallback, uji tombol `Konversi ke JSON`, uji UI form dinamis kategori, uji download template 4 sheet, serta uji import `.xlsx` Kendaraan + gambar Base64 → bucket & DB `attributes`.
