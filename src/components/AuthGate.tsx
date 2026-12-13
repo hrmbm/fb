@@ -1,6 +1,20 @@
 import React, { useState } from 'react';
-import { ShieldCheck, Lock, ArrowRight } from 'lucide-react';
-import { supabase, isSupabaseConfigured } from '../lib/supabase';
+import { ArrowRight, Lock, ShieldCheck } from 'lucide-react';
+import { supabase } from '../lib/supabase';
+
+function translateAuthError(message: string): string {
+  const lower = message.toLowerCase();
+  if (lower.includes('invalid login credentials')) {
+    return 'Email atau kata sandi salah. Jika baru pertama kali masuk, gunakan tab "Daftar Akun" untuk langsung membuat akun.';
+  }
+  if (lower.includes('user already registered')) {
+    return 'Email ini sudah terdaftar. Silakan masuk di tab "Masuk".';
+  }
+  if (lower.includes('email not confirmed')) {
+    return 'Email belum dikonfirmasi. Silakan cek kotak masuk email Anda.';
+  }
+  return message;
+}
 
 export const AuthGate: React.FC = () => {
   const [mode, setMode] = useState<'signin' | 'signup'>('signin');
@@ -17,7 +31,7 @@ export const AuthGate: React.FC = () => {
     setInfo(null);
 
     if (!email.trim() || password.length < 6) {
-      setError('Enter a valid email and a password of at least 6 characters.');
+      setError('Masukkan email yang valid dan kata sandi minimal 6 karakter.');
       return;
     }
 
@@ -39,14 +53,13 @@ export const AuthGate: React.FC = () => {
         });
         if (signUpErr) throw signUpErr;
         if (!data.session) {
-          setInfo(
-            'Account created. Check your email inbox to confirm your address before signing in (or enable Auto-Confirm in Supabase Auth).'
-          );
+          setInfo('Akun berhasil dibuat. Silakan masuk menggunakan email dan kata sandi Anda.');
           setMode('signin');
         }
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Authentication failed');
+      const raw = err instanceof Error ? err.message : 'Gagal masuk ke akun';
+      setError(translateAuthError(raw));
     } finally {
       setLoading(false);
     }
@@ -60,20 +73,14 @@ export const AuthGate: React.FC = () => {
             <ShieldCheck className="h-6 w-6" />
           </div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-            Omni Marketplace Command Center
+            Omni Marketplace
           </h1>
           <p className="mt-1.5 text-sm text-slate-600">
-            Multi-account workspace · API-free operations · Realtime CRM
+            Kelola akun Facebook, upload produk otomatis, dan balas pesan pembeli dalam satu layar.
           </p>
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
-          {!isSupabaseConfigured && (
-            <div className="mb-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
-              Supabase client environment variables (`VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`) are missing.
-            </div>
-          )}
-
+        <div className="rounded-xl border border-slate-200 bg-white p-6">
           <div className="mb-5 grid grid-cols-2 gap-1 rounded-lg bg-slate-100 p-1">
             <button
               type="button"
@@ -85,7 +92,7 @@ export const AuthGate: React.FC = () => {
                 mode === 'signin' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Operator Sign In
+              Masuk
             </button>
             <button
               type="button"
@@ -97,7 +104,7 @@ export const AuthGate: React.FC = () => {
                 mode === 'signup' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Create Account
+              Daftar Akun
             </button>
           </div>
 
@@ -105,14 +112,14 @@ export const AuthGate: React.FC = () => {
             {mode === 'signup' && (
               <div>
                 <label htmlFor="auth-fullname" className="block text-xs font-medium text-slate-700">
-                  Operator Name
+                  Nama Lengkap
                 </label>
                 <input
                   id="auth-fullname"
                   type="text"
                   value={fullName}
                   onChange={(e) => setFullName(e.target.value)}
-                  placeholder="e.g. Raka Pratama"
+                  placeholder="Contoh: Budi Santoso"
                   className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
                 />
               </div>
@@ -120,7 +127,7 @@ export const AuthGate: React.FC = () => {
 
             <div>
               <label htmlFor="auth-email" className="block text-xs font-medium text-slate-700">
-                Work Email
+                Email
               </label>
               <input
                 id="auth-email"
@@ -128,14 +135,14 @@ export const AuthGate: React.FC = () => {
                 required
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                placeholder="operator@company.com"
+                placeholder="email@anda.com"
                 className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
               />
             </div>
 
             <div>
               <label htmlFor="auth-password" className="block text-xs font-medium text-slate-700">
-                Workspace Password
+                Kata Sandi
               </label>
               <input
                 id="auth-password"
@@ -144,7 +151,7 @@ export const AuthGate: React.FC = () => {
                 minLength={6}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="Minimum 6 characters"
+                placeholder="Minimal 6 karakter"
                 className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
               />
             </div>
@@ -166,7 +173,7 @@ export const AuthGate: React.FC = () => {
               disabled={loading}
               className="flex w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50 transition-colors"
             >
-              {loading ? 'Authenticating...' : mode === 'signin' ? 'Sign In to Command Center' : 'Create Workspace Account'}
+              {loading ? 'Memproses...' : mode === 'signin' ? 'Masuk ke Dashboard' : 'Buat Akun'}
               <ArrowRight className="h-4 w-4" />
             </button>
           </form>
@@ -174,7 +181,7 @@ export const AuthGate: React.FC = () => {
           <div className="mt-5 flex items-start gap-2 border-t border-slate-100 pt-4 text-xs text-slate-500">
             <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400" />
             <span>
-              Protected by Supabase Auth &amp; Row-Level Security. Facebook passwords and browser cookies are never stored here.
+              Kata sandi Facebook Anda tidak pernah disimpan di database. Login FB dilakukan langsung di layar browser terenkripsi.
             </span>
           </div>
         </div>

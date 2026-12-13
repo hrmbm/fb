@@ -1,0 +1,162 @@
+export interface WorkerOpenLoginResponse {
+  viewerUrl: string;
+  ticket: string;
+  loggedIn: boolean;
+  checkpoint: boolean;
+  captchaDetected: boolean;
+  sessionStatus: 'active' | 'logged_out' | 'checkpoint';
+  url: string;
+}
+
+export interface WorkerCheckLoginResponse {
+  loggedIn: boolean;
+  checkpoint: boolean;
+  captchaDetected: boolean;
+  sessionStatus: 'active' | 'logged_out' | 'checkpoint';
+  url: string;
+}
+
+export interface WorkerHealthResponse {
+  status: string;
+  supabaseReady: boolean;
+  novncDirReady: boolean;
+  activeBrowsers: number;
+  timestamp: string;
+}
+
+export const INTEGRATED_WORKER_BASE = '/api/worker';
+
+export function getConfiguredWorkerUrl(): string {
+  const fromStorage = typeof window !== 'undefined' ? localStorage.getItem('omni_worker_url') || '' : '';
+  const fromEnv = (import.meta.env.VITE_WORKER_URL as string | undefined) || '';
+  const candidate = (fromStorage || fromEnv).trim().replace(/\/$/, '');
+  if (
+    !candidate ||
+    candidate.includes('127.0.0.1') ||
+    candidate.includes('localhost') ||
+    candidate.includes('YOUR_')
+  ) {
+    return INTEGRATED_WORKER_BASE;
+  }
+  return candidate;
+}
+
+export function getConfiguredWorkerToken(): string {
+  return typeof window !== 'undefined' ? (localStorage.getItem('omni_worker_token') || '').trim() : '';
+}
+
+function resolveEndpoint(workerUrl: string, apiPath: string): string {
+  const base = (workerUrl || INTEGRATED_WORKER_BASE).trim().replace(/\/$/, '');
+  if (base === INTEGRATED_WORKER_BASE || base.startsWith('/')) {
+    return `${base}${apiPath.replace(/^\/api/, '')}`;
+  }
+  return `${base}${apiPath}`;
+}
+
+function buildHeaders(accessToken: string, workerToken?: string): Record<string, string> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${accessToken}`,
+  };
+  const wt = workerToken ?? getConfiguredWorkerToken();
+  if (wt) headers['X-Worker-Token'] = wt;
+  return headers;
+}
+
+async function workerFetch<T>(
+  workerUrl: string,
+  apiPath: string,
+  accessToken: string,
+  init: RequestInit = {}
+): Promise<T> {
+  const endpoint = resolveEndpoint(workerUrl, apiPath);
+  const resp = await fetch(endpoint, {
+    ...init,
+    headers: {
+      ...buildHeaders(accessToken),
+      ...(init.headers as Record<string, string> | undefined),
+    },
+  });
+  const json = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(json.error || `Server browser merespons HTTP ${resp.status}`);
+  }
+  return json as T;
+}
+
+export async function checkWorkerHealth(workerUrl: string): Promise<WorkerHealthResponse | null> {
+  try {
+    const resp = await fetch(resolveEndpoint(workerUrl, '/api/health'), { method: 'GET' });
+    if (!resp.ok) return null;
+    return (await resp.json()) as WorkerHealthResponse;
+  } catch {
+    return null;
+  }
+}
+
+export async function openRemoteLoginBrowser(
+  workerUrl: string,
+  accessToken: string,
+  accountId: string
+): Promise<WorkerOpenLoginResponse> {
+  return workerFetch<WorkerOpenLoginResponse>(
+    workerUrl,
+    `/api/accounts/${accountId}/open-login`,
+    accessToken,
+    { method: 'POST' }
+  );
+}
+
+export async function checkRemoteLoginStatus(
+  workerUrl: string,
+  accessToken: string,
+  accountId: string
+): Promise<WorkerCheckLoginResponse> {
+  return workerFetch<WorkerCheckLoginResponse>(
+    workerUrl,
+    `/api/accounts/${accountId}/check-login`,
+    accessToken,
+    { method: 'POST' }
+  );
+}
+
+export async function closeRemoteBrowser(
+  workerUrl: string,
+  accessToken: string,
+  accountId: string
+): Promise<void> {
+  await workerFetch(workerUrl, `/api/accounts/${accountId}/close-browser`, accessToken, {
+    method: 'POST',
+  });
+}
+
+export async function triggerWorkerPublish(
+  workerUrl: string,
+  accessToken: string,
+  jobId: string
+): Promise<void> {
+  await workerFetch(workerUrl, `/api/publish`, accessToken, {
+    method: 'POST',
+    body: JSON.stringify({ jobId }),
+  });
+}
+
+export async function triggerWorkerInboxSync(
+  workerUrl: string,
+  accessToken: string,
+  accountId: string
+): Promise<{ syncedThreads: number; newMessages: number; error?: string }> {
+  return workerFetch(workerUrl, `/api/inbox/sync`, accessToken, {
+    method: 'POST',
+    body: JSON.stringify({ accountId }),
+  });
+}
+
+export async function triggerWorkerSendOutbound(
+  workerUrl: string,
+  accessToken: string
+): Promise<void> {
+  await workerFetch(workerUrl, `/api/inbox/send`, accessToken, {
+    method: 'POST',
+  });
+}

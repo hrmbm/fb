@@ -113,7 +113,7 @@ test('summarizeFunnelBySource separates actual/manually recorded vs estimated pi
 test('resolveAssetUrl preserves remote URLs and handles GitHub Pages subpaths', async () => {
   const { resolveAssetUrl } = await import('./domain');
   assert.equal(resolveAssetUrl('https://cdn.example.com/a.jpg', '/omni-cmd/'), 'https://cdn.example.com/a.jpg');
-  assert.equal(resolveAssetUrl('assets/sample/chair.jpg', '/omni-cmd/'), '/omni-cmd/assets/sample/chair.jpg');
-  assert.equal(resolveAssetUrl('/assets/sample/chair.jpg', '/omni-cmd'), '/omni-cmd/assets/sample/chair.jpg');
+  assert.equal(resolveAssetUrl('assets/photo.jpg', '/omni-cmd/'), '/omni-cmd/assets/photo.jpg');
+  assert.equal(resolveAssetUrl('/assets/photo.jpg', '/omni-cmd'), '/omni-cmd/assets/photo.jpg');
 });
 

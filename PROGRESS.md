@@ -1,29 +1,42 @@
-# OMNI MARKETPLACE COMMAND CENTER — PROGRESS LOG
+# OMNI MARKETPLACE — CATATAN PROGRES
 
-## PHASE 1–3 — Research, Architecture & Live Supabase Production
-- **[RESULT]**: Schema Postgres (`001_initial_schema.sql` — 26 tabel RLS + `pg_cron` + storage bucket) dan RPC static client (`002_static_rpcs_and_hardening.sql` — `get_workspace_storage_stats`, `run_scheduled_operations_now`, `seed_sample_workspace`) terpasang & terverifikasi di proyek Supabase `nrovjpkiuwpvimfbaooh`.
-- **[RESULT]**: Supabase Auth `mailer_autoconfirm = true` aktif; `WEBHOOK_SHARED_SECRET` tersimpan aman di Supabase Edge Function Secrets; Edge Function `ingest-event` ter-deploy live di `https://nrovjpkiuwpvimfbaooh.supabase.co/functions/v1/ingest-event` (mendukung JWT operator maupun `x-webhook-secret`, validasi kepemilikan `account_id`, serta deduplikasi idempoten).
+## Ringkasan Status Terkini
+Seluruh perombakan aplikasi, pembersihan data dummy, integrasi server browser remote langsung di aplikasi, aktivasi akun pengguna, serta pengujian end-to-end sudah diselesaikan.
 
-## PHASE 4–12 — 100% Static GitHub Pages Frontend + Docker/Companion Browser Stack
-- **[RESULT]**: Seluruh ketergantungan frontend terhadap `server.ts` (`/api/*`) dihilangkan sepenuhnya:
-  - Seed sample, database storage monitor, dan eksekusi scheduler cron kini memakai Supabase RPC (`SECURITY DEFINER` + cek `auth.uid()`).
-  - Download `omni-local-companion.mjs` diproses client-side via Vite `?raw` + `Blob`.
-  - Gambar produk starter disimpan di `public/assets/sample/{chair,camera,espresso}.jpg` dan di-resolve via `resolveAssetUrl(url, import.meta.env.BASE_URL)` agar bekerja di domain root maupun subpath GitHub Pages (`/repo-name/`).
-  - `vite.config.ts` otomatis menyalin `dist/index.html` ke `dist/404.html` dan mengatur PWA `start_url`/`scope` relatif (`./`).
-  - Ditambahkan `.github/workflows/deploy-pages.yml` untuk CI/CD GitHub Pages otomatis.
-- **[RESULT]**: Paket kontainer browser terisolasi siap pakai dibuat:
-  - `companion/local-companion.mjs` (v2.0.0): auto-deteksi Chrome/Edge/Chromium/Playwright/CloakBrowser, spawn & stop PID terisolasi (`--user-data-dir`), `GET /profiles/status`, `X-Companion-Token` opsional, serta header CORS/PNA untuk `*.github.io`.
-  - `docker/Dockerfile` + `docker/docker-compose.yml` + `docker/start-container.sh`: menjalankan Chromium terisolasi + Xvfb + Fluxbox + x11vnc + **noVNC web display** (`http://localhost:6080`) dan Local Companion (`http://127.0.0.1:47890`) dengan volume persisten `./browser-profiles`.
+---
 
-## PHASE 13 — Real Live Connection & Static-Bundle Verification
-| Test | Expected | Actual | Status |
-| :--- | :--- | :--- | :--- |
-| Domain Unit Tests (`node:test`) | 7 helper murni (termasuk `resolveAssetUrl` GitHub Pages subpath) lulus | 7/7 lulus (`npx --yes tsx --test src/lib/domain.test.ts`) | **PASS** |
-| Typecheck & Production Build (`vite build` root & `VITE_BASE_PATH=/omni-command/`) | Zero error; `dist/404.html`, manifest relatif `./`, dan `dist/assets/sample/*.jpg` terbentuk | Build sukses (`0` error TypeScript / Vite) | **PASS** |
-| Live Supabase RPC & Auth (`hrga.sfrd@gmail.com`) | `signInWithPassword`, `seed_sample_workspace()`, `get_workspace_storage_stats()`, `run_scheduled_operations_now()` sukses via JWT operator | Login sukses, 3 profil + 3 akun + 3 produk ter-seed, DB telemetry `14.08 MB`, `pg_cron` aktif | **Live PASS** |
-| Live Deployed Edge Function (`ingest-event`) | `POST` pertama membuat conversation + event (`201`), replay mengembalikan `200 duplicate`, cross-tenant `accountId` ditolak (`403`) | `201 processed` -> `200 duplicate` -> `403` terverifikasi langsung (probe dibersihkan) | **Live PASS** |
-| Real Local Companion + Isolated Chromium Profile | Companion deteksi binary Chromium, spawn kontainer `--user-data-dir`, melapor PID di `/profiles/status`, lalu menghentikan proses | `chrome-headless-shell` ter-launch dengan PID aktif & direktori profil terbuat, lalu di-`Stop` bersih | **Live PASS** |
-| Static Bundle Browser E2E (`vite preview` tanpa Express + `playwright-cli`) | Signup, Seed RPC, gambar produk termuat (`naturalWidth > 0`), Browser Container Launch/Stop, Automation RPC, Integration Live Edge, Settings DB Quota + Mobile `390x844` Inbox (`0px` overflow, `0` console error) | Seluruh alur lulus di static preview (`Errors: 0`), desktop & mobile screenshots tervalidasi visual | **Live E2E PASS** |
+## Log Kemajuan Per Tahap
 
-## PHASE 14 — Operator Credentials & Trial Ready
-- **[RESULT]**: Akun operator `hrga.sfrd@gmail.com` sudah aktif dan ter-konfirmasi di Supabase Auth beserta starter kontainer `Cloak-JKT-01`, `Cloak-BDG-02`, dan `Container-SBY-03` untuk langsung mencoba login Facebook di kontainer terisolasi.
+### 1. Pembersihan Database & Penghapusan Data Dummy
+- **[SELESAI]**: Fungsi `public.seed_sample_workspace()`, endpoint seed, gambar dummy, dan seluruh komponen/menu lama (12 modul kompleks, referensi `CloakBrowser`, serta setup `localhost:47890`) telah dihapus dari repository.
+- **[SELESAI]**: Workspace akun `hrga.sfrd@gmail.com` diverifikasi bersih (0 akun dummy, 0 produk dummy, 0 pesan dummy).
+- **[SELESAI]**: `mockSupabase.ts` dihapus sepenuhnya sehingga aplikasi selalu memakai Supabase asli.
+
+### 2. Skema Supabase & Realtime (`003_overhaul_cloud_worker.sql`)
+- **[SELESAI]**: Migrasi diterapkan ke proyek Supabase `nrovjpkiuwpvimfbaooh`:
+  - Tabel `outbound_messages` aktif dengan kebijakan RLS per pemilik akun.
+  - Tabel `customers`, `conversations`, `messages`, `outbound_messages`, `products`, `product_images`, `listings`, `publishing_jobs`, dan `social_accounts` seluruhnya terpasang di publikasi `supabase_realtime`.
+  - Bucket Storage `product-images` dan `listing-proofs` aktif beserta kebijakan upload/akses aman.
+
+### 3. Aplikasi Web 4 Menu & Pengalaman Tanpa Konfigurasi
+- **[SELESAI]**: Antarmuka diubah penuh ke Bahasa Indonesia dengan 4 menu utama: **Akun Facebook**, **Produk Saya**, **Antrean & Status Upload**, dan **Pesan Masuk (Live)**.
+- **[SELESAI]**: Permintaan konfigurasi URL Supabase, URL Worker, maupun token/secret dihilangkan dari alur penggunaan aplikasi. Frontend otomatis terhubung ke Supabase dan ke worker terintegrasi (`/api/worker`).
+- **[SELESAI]**: Akun `aboremosdra@gmail.com` sudah dibuat dan terkonfirmasi (`email_confirmed_at` aktif, login `signInWithPassword` terverifikasi HTTP `200`). Akun `hrga.sfrd@gmail.com` juga aktif dan bersih.
+
+### 4. Browser Remote Interaktif & Otomasi Marketplace
+- **[SELESAI]**: `server/integratedWorker.ts` dan `server/liveViewerHtml.ts` terpasang langsung di `server.ts`:
+  - Membuka profil Playwright Chromium persisten per akun FB ke `https://www.facebook.com/` dan menayangkan layar interaktif real-time (klik, scroll, ketik, tempel teks) lewat WebSocket `/api/worker/ws`.
+  - Menjalankan pengecekan sesi FB asli (`c_user` cookie + deteksi form login/checkpoint/CAPTCHA).
+  - Menjalankan upload nyata ke `facebook.com/marketplace/create/item`, mengunggah foto dari Supabase Storage, menangkap screenshot bukti, serta meneruskan status checkpoint/CAPTCHA ke UI.
+  - Menyediakan sinkronisasi inbox FB & pengiriman balasan antrean `outbound_messages`.
+- **[SELESAI]**: Paket Docker mandiri di `worker/` tetap tersedia dan ter-build bersih (`tsc --noEmit` 0 error) bagi deployment eksternal.
+
+### 5. Hasil Verifikasi & Pengujian
+| Pengujian | Cakupan | Hasil |
+| :--- | :--- | :--- |
+| Unit Test Domain (`src/lib/domain.test.ts`) | 7 skenario logika domain & URL asset | **LULUS (7/7)** |
+| Verifikasi Login Akun (`aboremosdra@gmail.com`) | Supabase Auth `signInWithPassword` | **LULUS (HTTP 200)** |
+| Integrated Worker & Live Viewer Stream | `/api/worker/health`, auth gate `401`, `open-login`, streaming frame WebSocket CDP, `check-login` jujur `logged_out` | **LULUS** |
+| Upload Storage + Antrean Upload FB Nyata | Upload gambar ke `product-images`, worker membuka FB Marketplace, deteksi belum login, unggah screenshot ke `listing-proofs` | **LULUS** |
+| Simulasi DOM Form FB Marketplace | Verifikasi selector Playwright untuk foto, judul, harga, kategori, kondisi, deskripsi, lokasi, dan publish | **LULUS** |
+| UI Browser + Realtime Inbox + Balas Chat | Login lewat UI, 4 menu tampil, pesan baru muncul live tanpa refresh + toast, kirim balasan masuk ke `outbound_messages`, 0 console error | **LULUS** |

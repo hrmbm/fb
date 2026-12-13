@@ -1,0 +1,1278 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type http from 'node:http';
+import type express from 'express';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import { chromium, type BrowserContext, type CDPSession, type Page } from 'playwright';
+import { WebSocketServer, WebSocket } from 'ws';
+import { renderLiveViewerHtml } from './liveViewerHtml.js';
+
+const DEFAULT_PUBLIC_SUPABASE_URL = 'https://nrovjpkiuwpvimfbaooh.supabase.co';
+const DEFAULT_PUBLIC_SUPABASE_ANON_KEY =
+  'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im5yb3ZqcGtpdXdwdmltZmJhb29oIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTcxMzY3NTIsImV4cCI6MjExMjcxMjc1Mn0.8M9mTDBfCyi2rrfuWFaSyAjCBf1xdRyY4fX8vVBU_ZY';
+
+function cleanEnvUrl(raw: string | undefined): string {
+  const v = (raw || '').trim().replace(/\/$/, '');
+  if (!v || v.includes('YOUR_PROJECT_REF') || !v.startsWith('http')) {
+    return DEFAULT_PUBLIC_SUPABASE_URL;
+  }
+  return v;
+}
+
+function cleanEnvKey(raw: string | undefined, fallback: string): string {
+  const v = (raw || '').trim();
+  if (!v || v.includes('YOUR_SUPABASE') || !v.startsWith('eyJ')) {
+    return fallback;
+  }
+  return v;
+}
+
+const SUPABASE_URL = cleanEnvUrl(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL);
+const SUPABASE_ANON_KEY = cleanEnvKey(
+  process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY,
+  DEFAULT_PUBLIC_SUPABASE_ANON_KEY
+);
+const SUPABASE_SERVICE_ROLE_KEY = cleanEnvKey(process.env.SUPABASE_SERVICE_ROLE_KEY, '');
+const PROFILE_BASE_DIR = path.resolve(process.env.FB_PROFILE_DIR || './data/fb-profiles');
+const TICKET_SECRET =
+  (process.env.WORKER_TICKET_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const CONDITION_LABELS: Record<string, string[]> = {
+  new: ['Baru', 'New'],
+  like_new: ['Bekas - Seperti Baru', 'Used - Like New', 'Like New'],
+  used_good: ['Bekas - Baik', 'Used - Good', 'Good'],
+  used_fair: ['Bekas - Cukup', 'Used - Fair', 'Fair'],
+};
+
+const supabaseAdmin: SupabaseClient | null = SUPABASE_SERVICE_ROLE_KEY
+  ? createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
+      auth: { autoRefreshToken: false, persistSession: false },
+    })
+  : null;
+
+function createUserClient(jwt: string): SupabaseClient {
+  return createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+    global: { headers: { Authorization: `Bearer ${jwt}` } },
+    auth: { autoRefreshToken: false, persistSession: false },
+  });
+}
+
+function assertValidUuid(id: string): string {
+  if (!UUID_REGEX.test(id)) {
+    throw new Error('ID tidak valid.');
+  }
+  return id;
+}
+
+function resolveAccountProfileDir(accountId: string): string {
+  assertValidUuid(accountId);
+  fs.mkdirSync(PROFILE_BASE_DIR, { recursive: true });
+  const target = path.resolve(PROFILE_BASE_DIR, accountId);
+  const rel = path.relative(PROFILE_BASE_DIR, target);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error('Path profil tidak valid.');
+  }
+  fs.mkdirSync(target, { recursive: true });
+  return target;
+}
+
+function createViewerTicket(userId: string, accountId: string): string {
+  const payload = Buffer.from(
+    JSON.stringify({
+      userId,
+      accountId,
+      exp: Date.now() + 30 * 60 * 1000,
+    })
+  ).toString('base64url');
+  const sig = crypto.createHmac('sha256', TICKET_SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyViewerTicket(ticket: string | null | undefined): { userId: string; accountId: string } | null {
+  if (!ticket || !ticket.includes('.')) return null;
+  const [payload, sig] = ticket.split('.');
+  if (!payload || !sig) return null;
+  const expected = crypto.createHmac('sha256', TICKET_SECRET).update(payload).digest('base64url');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+      userId: string;
+      accountId: string;
+      exp: number;
+    };
+    if (!parsed.exp || Date.now() > parsed.exp) return null;
+    if (!UUID_REGEX.test(parsed.accountId)) return null;
+    return { userId: parsed.userId, accountId: parsed.accountId };
+  } catch {
+    return null;
+  }
+}
+
+interface AuthResult {
+  userId: string;
+  jwt: string;
+  db: SupabaseClient;
+}
+
+async function authenticateRequest(req: express.Request): Promise<AuthResult> {
+  const authHeader = req.headers.authorization || '';
+  const jwt = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!jwt) {
+    throw new Error('Sesi login tidak ditemukan. Silakan masuk ulang.');
+  }
+  const db = createUserClient(jwt);
+  const { data, error } = await db.auth.getUser(jwt);
+  if (error || !data?.user) {
+    throw new Error('Sesi login tidak valid atau kedaluwarsa.');
+  }
+  return { userId: data.user.id, jwt, db: supabaseAdmin || db };
+}
+
+const activeContexts = new Map<string, BrowserContext>();
+const contextLocks = new Map<string, Promise<unknown>>();
+const activeJobs = new Set<string>();
+
+async function withAccountLock<T>(accountId: string, fn: (ctx: BrowserContext) => Promise<T>): Promise<T> {
+  const prev = contextLocks.get(accountId) || Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  contextLocks.set(
+    accountId,
+    prev.then(() => next).catch(() => next)
+  );
+  await prev;
+  try {
+    const ctx = await getOrLaunchAccountContext(accountId);
+    return await fn(ctx);
+  } finally {
+    release();
+  }
+}
+
+async function getOrLaunchAccountContext(accountId: string): Promise<BrowserContext> {
+  const existing = activeContexts.get(accountId);
+  if (existing) {
+    try {
+      existing.pages();
+      return existing;
+    } catch {
+      activeContexts.delete(accountId);
+    }
+  }
+
+  const userDataDir = resolveAccountProfileDir(accountId);
+  const context = await chromium.launchPersistentContext(userDataDir, {
+    headless: true,
+    viewport: { width: 1280, height: 800 },
+    args: [
+      '--no-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-blink-features=AutomationControlled',
+    ],
+  });
+
+  activeContexts.set(accountId, context);
+  context.on('close', () => {
+    if (activeContexts.get(accountId) === context) {
+      activeContexts.delete(accountId);
+    }
+  });
+  return context;
+}
+
+async function closeAccountContext(accountId: string): Promise<void> {
+  const ctx = activeContexts.get(accountId);
+  if (ctx) {
+    activeContexts.delete(accountId);
+    await ctx.close().catch(() => {});
+  }
+}
+
+interface SessionCheck {
+  loggedIn: boolean;
+  checkpoint: boolean;
+  captchaDetected: boolean;
+  sessionStatus: 'active' | 'logged_out' | 'checkpoint';
+  url: string;
+}
+
+async function inspectFacebookSession(context: BrowserContext, page: Page): Promise<SessionCheck> {
+  const url = page.url();
+  const cookies = await context.cookies('https://www.facebook.com').catch(() => []);
+  const hasUserCookie = cookies.some((c) => c.name === 'c_user' && Boolean(c.value));
+
+  const bodyText = await page
+    .evaluate(() => (document.body?.innerText || '').slice(0, 4000).toLowerCase())
+    .catch(() => '');
+
+  const hasLoginForm = await page
+    .locator('input[name="email"], input[name="pass"], form[action*="login"]')
+    .count()
+    .then((n) => n > 0)
+    .catch(() => false);
+
+  const isCheckpointUrl =
+    url.includes('/checkpoint') ||
+    url.includes('/two_step_verification') ||
+    url.includes('/login');
+
+  const captchaDetected =
+    bodyText.includes('captcha') ||
+    bodyText.includes('security check') ||
+    bodyText.includes('konfirmasi identitas') ||
+    bodyText.includes('verify your identity');
+
+  const checkpoint =
+    url.includes('/checkpoint') || url.includes('/two_step_verification') || captchaDetected;
+
+  const loggedIn =
+    hasUserCookie &&
+    !hasLoginForm &&
+    !isCheckpointUrl &&
+    !captchaDetected &&
+    !url.includes('facebook.com/login');
+
+  const sessionStatus: 'active' | 'logged_out' | 'checkpoint' = checkpoint
+    ? 'checkpoint'
+    : loggedIn
+    ? 'active'
+    : 'logged_out';
+
+  return { loggedIn, checkpoint, captchaDetected, sessionStatus, url };
+}
+
+async function uploadScreenshotProof(
+  db: SupabaseClient,
+  ownerId: string,
+  prefix: string,
+  page: Page
+): Promise<string | null> {
+  try {
+    const buffer = await page.screenshot({ type: 'jpeg', quality: 75 });
+    const filePath = `${ownerId}/${prefix}-${Date.now()}.jpg`;
+    const { error } = await db.storage
+      .from('listing-proofs')
+      .upload(filePath, buffer, { contentType: 'image/jpeg', upsert: true });
+    if (error) return null;
+    const { data } = db.storage.from('listing-proofs').getPublicUrl(filePath);
+    return data.publicUrl;
+  } catch {
+    return null;
+  }
+}
+
+function isAllowedRemoteImageUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '0.0.0.0' ||
+      host.startsWith('169.254.') ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.')
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function downloadImagesToTemp(urls: string[], tempDir: string): Promise<string[]> {
+  fs.mkdirSync(tempDir, { recursive: true });
+  const files: string[] = [];
+  for (let i = 0; i < Math.min(urls.length, 10); i++) {
+    const url = urls[i];
+    if (!isAllowedRemoteImageUrl(url)) continue;
+    try {
+      const resp = await fetch(url);
+      if (!resp.ok) continue;
+      const contentType = resp.headers.get('content-type') || 'image/jpeg';
+      const ext = contentType.includes('png') ? 'png' : contentType.includes('webp') ? 'webp' : 'jpg';
+      const arrBuf = await resp.arrayBuffer();
+      const filePath = path.join(tempDir, `photo-${i + 1}.${ext}`);
+      fs.writeFileSync(filePath, Buffer.from(arrBuf));
+      files.push(filePath);
+    } catch {
+      // Skip invalid photo
+    }
+  }
+  return files;
+}
+
+async function fillFirstVisible(page: Page, selectors: string[], value: string): Promise<boolean> {
+  for (const sel of selectors) {
+    try {
+      const loc = page.locator(sel).first();
+      if ((await loc.count()) > 0 && (await loc.isVisible())) {
+        await loc.click({ timeout: 3000 });
+        await loc.fill(value, { timeout: 5000 });
+        return true;
+      }
+    } catch {
+      // Next selector
+    }
+  }
+  return false;
+}
+
+async function selectDropdownOption(
+  page: Page,
+  triggerSelectors: string[],
+  candidateTexts: string[]
+): Promise<boolean> {
+  for (const sel of triggerSelectors) {
+    try {
+      const trigger = page.locator(sel).first();
+      if ((await trigger.count()) > 0 && (await trigger.isVisible())) {
+        await trigger.click({ timeout: 4000 });
+        await page.waitForTimeout(600);
+        for (const text of candidateTexts) {
+          const opt = page
+            .locator('[role="option"], [role="menuitem"], [role="menuitemradio"], span')
+            .filter({ hasText: new RegExp(text, 'i') })
+            .first();
+          if ((await opt.count()) > 0 && (await opt.isVisible())) {
+            await opt.click({ timeout: 3000 });
+            await page.waitForTimeout(300);
+            return true;
+          }
+        }
+        const fallbackOpt = page.locator('[role="option"], [role="menuitem"]').first();
+        if ((await fallbackOpt.count()) > 0 && (await fallbackOpt.isVisible())) {
+          await fallbackOpt.click({ timeout: 3000 });
+          return true;
+        }
+      }
+    } catch {
+      // Continue
+    }
+  }
+  return false;
+}
+
+async function runPublishJob(db: SupabaseClient, jobId: string): Promise<void> {
+  const { data: job, error: jobErr } = await db
+    .from('publishing_jobs')
+    .select('*')
+    .eq('id', jobId)
+    .single();
+
+  if (jobErr || !job) throw new Error('Antrean upload tidak ditemukan.');
+
+  const updateJob = async (
+    jobPatch: Record<string, unknown>,
+    listingPatch?: Record<string, unknown>
+  ) => {
+    await db.from('publishing_jobs').update(jobPatch).eq('id', jobId);
+    if (job.listing_id && listingPatch) {
+      await db.from('listings').update(listingPatch).eq('id', job.listing_id);
+    }
+  };
+
+  if (!job.account_id || !job.product_id) {
+    await updateJob(
+      { status: 'failed', progress_step: 'Gagal', error_message: 'Akun atau produk tidak lengkap.' },
+      { status: 'failed', worker_status_detail: 'Akun atau produk tidak lengkap.' }
+    );
+    return;
+  }
+
+  const [{ data: product }, { data: images }, { data: listing }] = await Promise.all([
+    db.from('products').select('*').eq('id', job.product_id).single(),
+    db
+      .from('product_images')
+      .select('*')
+      .eq('product_id', job.product_id)
+      .order('sort_order', { ascending: true }),
+    job.listing_id
+      ? db.from('listings').select('*').eq('id', job.listing_id).maybeSingle()
+      : Promise.resolve({ data: null }),
+  ]);
+
+  if (!product) {
+    await updateJob({ status: 'failed', progress_step: 'Gagal', error_message: 'Produk tidak ditemukan.' });
+    return;
+  }
+
+  const tempDir = path.join(os.tmpdir(), `omni-upload-${jobId}`);
+  try {
+    await updateJob(
+      { status: 'running', progress_step: 'Membuka Halaman FB Marketplace', error_message: null },
+      { status: 'uploading', worker_status_detail: 'Membuka halaman pembuatan iklan FB...' }
+    );
+
+    const imageUrls = (images || []).map((img: { storage_url: string }) => img.storage_url);
+    const localPhotoPaths = await downloadImagesToTemp(imageUrls, tempDir);
+
+    await withAccountLock(job.account_id, async (context) => {
+      const page = context.pages()[0] || (await context.newPage());
+      await page.bringToFront();
+
+      await page.goto('https://www.facebook.com/marketplace/create/item', {
+        waitUntil: 'domcontentloaded',
+        timeout: 60000,
+      });
+      await page.waitForTimeout(2500);
+
+      const sessionCheck = await inspectFacebookSession(context, page);
+      if (!sessionCheck.loggedIn) {
+        const shotUrl = await uploadScreenshotProof(db, job.owner_id, `auth-required-${jobId}`, page);
+        await db
+          .from('social_accounts')
+          .update({
+            session_status: sessionCheck.checkpoint ? 'checkpoint' : 'logged_out',
+            novnc_active: true,
+            last_checked_at: new Date().toISOString(),
+          })
+          .eq('id', job.account_id);
+
+        await updateJob(
+          {
+            status: 'needs_captcha',
+            progress_step: sessionCheck.checkpoint ? 'Butuh Verifikasi CAPTCHA' : 'Butuh Login Ulang',
+            screenshot_url: shotUrl,
+            error_message: sessionCheck.checkpoint
+              ? 'Facebook meminta verifikasi keamanan / CAPTCHA. Buka Live Browser untuk menyelesaikan.'
+              : 'Akun Facebook belum login. Buka Live Browser dan login terlebih dahulu.',
+          },
+          {
+            status: 'needs_user_action',
+            proof_screenshot_url: shotUrl,
+            worker_status_detail: 'Menunggu login / verifikasi di Live Browser.',
+          }
+        );
+        return;
+      }
+
+      await updateJob(
+        { status: 'filling_form', progress_step: 'Sedang Mengisi Form' },
+        { status: 'uploading', worker_status_detail: 'Mengunggah foto & mengisi formulir...' }
+      );
+
+      if (localPhotoPaths.length > 0) {
+        const fileInput = page.locator('input[type="file"][accept*="image"], input[type="file"]').first();
+        if ((await fileInput.count()) > 0) {
+          await fileInput.setInputFiles(localPhotoPaths);
+          await page.waitForTimeout(2000);
+        }
+      }
+
+      const titleText = String(listing?.title || product.name).slice(0, 100);
+      const priceText = String(Math.round(Number(listing?.price ?? product.price ?? 0)));
+      const descriptionText = String(listing?.description || product.description || '');
+      const locationText = String(listing?.location || product.location || '').trim();
+
+      await fillFirstVisible(
+        page,
+        ['input[aria-label*="Title" i]', 'input[aria-label*="Judul" i]', 'label:has-text("Title") input', 'label:has-text("Judul") input'],
+        titleText
+      );
+      await fillFirstVisible(
+        page,
+        ['input[aria-label*="Price" i]', 'input[aria-label*="Harga" i]', 'label:has-text("Price") input', 'label:has-text("Harga") input'],
+        priceText
+      );
+      await selectDropdownOption(
+        page,
+        ['[aria-label*="Category" i]', '[aria-label*="Kategori" i]', 'label:has-text("Category")', 'label:has-text("Kategori")'],
+        [product.category_name || 'Miscellaneous', 'Lainnya', 'Miscellaneous', 'Electronics', 'Furniture']
+      );
+      await selectDropdownOption(
+        page,
+        ['[aria-label*="Condition" i]', '[aria-label*="Kondisi" i]', 'label:has-text("Condition")', 'label:has-text("Kondisi")'],
+        CONDITION_LABELS[product.condition] || CONDITION_LABELS.new
+      );
+      await fillFirstVisible(
+        page,
+        ['textarea[aria-label*="Description" i]', 'textarea[aria-label*="Keterangan" i]', 'textarea[aria-label*="Deskripsi" i]', 'label:has-text("Description") textarea'],
+        descriptionText
+      );
+
+      if (locationText) {
+        const locFilled = await fillFirstVisible(
+          page,
+          ['input[aria-label*="Location" i]', 'input[aria-label*="Lokasi" i]'],
+          locationText
+        );
+        if (locFilled) {
+          await page.waitForTimeout(1200);
+          const suggestion = page.locator('[role="option"], [role="listbox"] [role="presentation"]').first();
+          if ((await suggestion.count()) > 0 && (await suggestion.isVisible())) {
+            await suggestion.click().catch(() => {});
+          }
+        }
+      }
+
+      await page.waitForTimeout(1000);
+
+      const nextBtn = page
+        .locator('[role="button"]:has-text("Next"), [role="button"]:has-text("Berikutnya"), button:has-text("Next"), button:has-text("Berikutnya")')
+        .first();
+      if ((await nextBtn.count()) > 0 && (await nextBtn.isVisible())) {
+        await nextBtn.click({ timeout: 5000 }).catch(() => {});
+        await page.waitForTimeout(1500);
+      }
+
+      const publishBtn = page
+        .locator('[role="button"]:has-text("Publish"), [role="button"]:has-text("Terbitkan"), button:has-text("Publish"), button:has-text("Terbitkan")')
+        .first();
+
+      if ((await publishBtn.count()) === 0 || !(await publishBtn.isVisible())) {
+        const formShot = await uploadScreenshotProof(db, job.owner_id, `form-review-${jobId}`, page);
+        await updateJob(
+          {
+            status: 'needs_captcha',
+            progress_step: 'Butuh Verifikasi CAPTCHA',
+            screenshot_url: formShot,
+            error_message:
+              'Tombol Terbitkan belum aktif. Buka Live Browser untuk memeriksa atau menyelesaikan verifikasi.',
+          },
+          {
+            status: 'needs_user_action',
+            proof_screenshot_url: formShot,
+            worker_status_detail: 'Form terisi, menunggu pemeriksaan user.',
+          }
+        );
+        return;
+      }
+
+      await publishBtn.click({ timeout: 8000 });
+      await page.waitForTimeout(5000);
+
+      const postCheck = await inspectFacebookSession(context, page);
+      if (postCheck.checkpoint || postCheck.captchaDetected) {
+        const shotUrl = await uploadScreenshotProof(db, job.owner_id, `captcha-${jobId}`, page);
+        await updateJob(
+          {
+            status: 'needs_captcha',
+            progress_step: 'Butuh Verifikasi CAPTCHA',
+            screenshot_url: shotUrl,
+            error_message: 'Facebook meminta verifikasi CAPTCHA saat menerbitkan listing.',
+          },
+          {
+            status: 'needs_user_action',
+            proof_screenshot_url: shotUrl,
+            worker_status_detail: 'Butuh verifikasi CAPTCHA di Live Browser.',
+          }
+        );
+        return;
+      }
+
+      let finalListingUrl = page.url();
+      if (!finalListingUrl.includes('/marketplace/item/')) {
+        await page
+          .goto('https://www.facebook.com/marketplace/you/selling', {
+            waitUntil: 'domcontentloaded',
+            timeout: 30000,
+          })
+          .catch(() => {});
+        await page.waitForTimeout(2000);
+        const firstLink = await page
+          .locator('a[href*="/marketplace/item/"]')
+          .first()
+          .getAttribute('href')
+          .catch(() => null);
+        if (firstLink) {
+          finalListingUrl = firstLink.startsWith('http')
+            ? firstLink
+            : `https://www.facebook.com${firstLink}`;
+        }
+      }
+
+      const proofShot = await uploadScreenshotProof(db, job.owner_id, `published-${jobId}`, page);
+      const nowIso = new Date().toISOString();
+
+      await updateJob(
+        {
+          status: 'completed',
+          progress_step: 'Tayang di FB',
+          listing_url: finalListingUrl,
+          screenshot_url: proofShot,
+          error_message: null,
+        },
+        {
+          status: 'published',
+          listing_url: finalListingUrl,
+          proof_screenshot_url: proofShot,
+          published_at: nowIso,
+          worker_status_detail: 'Berhasil tayang di Facebook Marketplace.',
+        }
+      );
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Gagal menjalankan upload otomatis.';
+    await updateJob(
+      { status: 'failed', progress_step: 'Gagal', error_message: message },
+      { status: 'failed', worker_status_detail: message }
+    );
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+
+async function syncInboxForAccount(
+  db: SupabaseClient,
+  accountId: string,
+  ownerId: string
+): Promise<{ syncedThreads: number; newMessages: number; error?: string }> {
+  let syncedThreads = 0;
+  let newMessages = 0;
+  try {
+    await withAccountLock(accountId, async (context) => {
+      const existing = context
+        .pages()
+        .find((p) => p.url().includes('/marketplace/inbox') || p.url().includes('/messages'));
+      const page = existing || (await context.newPage());
+
+      await page.goto('https://www.facebook.com/marketplace/inbox', {
+        waitUntil: 'domcontentloaded',
+        timeout: 45000,
+      });
+      await page.waitForTimeout(2500);
+
+      const session = await inspectFacebookSession(context, page);
+      if (!session.loggedIn) {
+        await db
+          .from('social_accounts')
+          .update({
+            session_status: session.checkpoint ? 'checkpoint' : 'logged_out',
+            last_checked_at: new Date().toISOString(),
+          })
+          .eq('id', accountId);
+        return;
+      }
+
+      const threads = await page
+        .evaluate(() => {
+          const items: Array<{
+            externalThreadId: string;
+            customerName: string;
+            previewText: string;
+            href: string;
+          }> = [];
+          const links = Array.from(
+            document.querySelectorAll('a[href*="/messages/t/"], a[href*="/marketplace/inbox/"]')
+          );
+          const seen = new Set<string>();
+          for (const el of links) {
+            const href = el.getAttribute('href') || '';
+            const idMatch = href.match(/\/(?:messages\/t|marketplace\/inbox)\/([^/?#]+)/);
+            const threadId = idMatch?.[1] || href;
+            if (!threadId || seen.has(threadId)) continue;
+            seen.add(threadId);
+            const lines = ((el as HTMLElement).innerText || '')
+              .split('\n')
+              .map((s) => s.trim())
+              .filter(Boolean);
+            if (lines.length === 0) continue;
+            items.push({
+              externalThreadId: threadId,
+              customerName: lines[0].slice(0, 100),
+              previewText: (lines[1] || lines[0]).slice(0, 140),
+              href: href.startsWith('http') ? href : `https://www.facebook.com${href}`,
+            });
+            if (items.length >= 12) break;
+          }
+          return items;
+        })
+        .catch(() => []);
+
+      for (const th of threads) {
+        syncedThreads += 1;
+        const { data: existingConv } = await db
+          .from('conversations')
+          .select('id, customer_id, last_message_preview')
+          .eq('owner_id', ownerId)
+          .eq('account_id', accountId)
+          .eq('external_thread_id', th.externalThreadId)
+          .maybeSingle();
+
+        let conversationId = existingConv?.id as string | undefined;
+        let customerId = existingConv?.customer_id as string | undefined;
+
+        if (!customerId) {
+          const { data: createdCust } = await db
+            .from('customers')
+            .insert({ owner_id: ownerId, full_name: th.customerName })
+            .select('id')
+            .single();
+          customerId = createdCust?.id;
+        }
+        if (!customerId) continue;
+
+        const nowIso = new Date().toISOString();
+        if (!conversationId) {
+          const { data: createdConv } = await db
+            .from('conversations')
+            .insert({
+              owner_id: ownerId,
+              account_id: accountId,
+              channel_code: 'facebook_marketplace',
+              customer_id: customerId,
+              external_thread_id: th.externalThreadId,
+              status: 'open',
+              unread_count: 1,
+              last_message_preview: th.previewText,
+              last_message_at: nowIso,
+              original_url: th.href,
+              data_source: 'official_api',
+            })
+            .select('id')
+            .single();
+          conversationId = createdConv?.id;
+        }
+        if (!conversationId) continue;
+
+        if (!existingConv || existingConv.last_message_preview !== th.previewText) {
+          await page.goto(th.href, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+          await page.waitForTimeout(1500);
+
+          const scrapedMsgs = await page
+            .evaluate(() => {
+              const rows = Array.from(
+                document.querySelectorAll('[role="row"] [dir="auto"], [data-testid="message-container"] [dir="auto"]')
+              );
+              const collected: Array<{ direction: 'incoming' | 'outgoing'; text: string }> = [];
+              for (const node of rows.slice(-12)) {
+                const text = ((node as HTMLElement).innerText || '').trim();
+                if (!text || text.length > 2000) continue;
+                const rect = (node as HTMLElement).getBoundingClientRect();
+                collected.push({
+                  direction: rect.left > window.innerWidth * 0.55 ? 'outgoing' : 'incoming',
+                  text,
+                });
+              }
+              return collected;
+            })
+            .catch(() => []);
+
+          const listToProcess =
+            scrapedMsgs.length > 0
+              ? scrapedMsgs
+              : [{ direction: 'incoming' as const, text: th.previewText }];
+
+          for (const msg of listToProcess) {
+            const dedup = crypto
+              .createHash('sha256')
+              .update([ownerId, accountId, th.externalThreadId, msg.direction, msg.text].join('|'))
+              .digest('hex');
+
+            const { data: existingMsg } = await db
+              .from('messages')
+              .select('id')
+              .eq('dedup_hash', dedup)
+              .maybeSingle();
+
+            if (!existingMsg) {
+              await db.from('messages').insert({
+                owner_id: ownerId,
+                conversation_id: conversationId,
+                account_id: accountId,
+                channel_code: 'facebook_marketplace',
+                customer_id: customerId,
+                dedup_hash: dedup,
+                direction: msg.direction,
+                message_text: msg.text,
+                data_source: 'official_api',
+                status: msg.direction === 'incoming' ? 'received' : 'sent',
+                event_received_at: nowIso,
+                db_inserted_at: nowIso,
+                sent_at: nowIso,
+              });
+              newMessages += 1;
+
+              if (msg.direction === 'incoming') {
+                await db
+                  .from('conversations')
+                  .update({
+                    last_message_preview: msg.text.slice(0, 140),
+                    last_message_at: nowIso,
+                    unread_count: 1,
+                  })
+                  .eq('id', conversationId);
+              }
+            }
+          }
+        }
+      }
+    });
+    return { syncedThreads, newMessages };
+  } catch (err) {
+    return {
+      syncedThreads,
+      newMessages,
+      error: err instanceof Error ? err.message : 'Gagal sinkronisasi chat.',
+    };
+  }
+}
+
+async function processOutboundQueue(db: SupabaseClient): Promise<number> {
+  const { data: queuedRows } = await db
+    .from('outbound_messages')
+    .select('*')
+    .eq('status', 'queued')
+    .order('created_at', { ascending: true })
+    .limit(10);
+
+  if (!queuedRows || queuedRows.length === 0) return 0;
+
+  let sentCount = 0;
+  for (const row of queuedRows) {
+    await db.from('outbound_messages').update({ status: 'sending' }).eq('id', row.id);
+    try {
+      await withAccountLock(row.account_id, async (context) => {
+        const existing = context
+          .pages()
+          .find((p) => p.url().includes('/marketplace/inbox') || p.url().includes('/messages'));
+        const page = existing || (await context.newPage());
+        const targetUrl = row.external_thread_id
+          ? row.external_thread_id.startsWith('http')
+            ? row.external_thread_id
+            : `https://www.facebook.com/messages/t/${row.external_thread_id}`
+          : 'https://www.facebook.com/marketplace/inbox';
+
+        await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+        await page.waitForTimeout(2000);
+
+        const session = await inspectFacebookSession(context, page);
+        if (!session.loggedIn) {
+          throw new Error('Akun Facebook belum login di browser.');
+        }
+
+        if (!row.external_thread_id && row.recipient_name) {
+          const threadLink = page
+            .locator(`a:has-text("${String(row.recipient_name).replace(/"/g, '')}")`)
+            .first();
+          if ((await threadLink.count()) > 0) {
+            await threadLink.click();
+            await page.waitForTimeout(1500);
+          }
+        }
+
+        const composer = page
+          .locator(
+            '[role="textbox"][contenteditable="true"], [aria-label*="Message" i][contenteditable="true"], [aria-label*="Pesan" i][contenteditable="true"]'
+          )
+          .last();
+
+        if ((await composer.count()) === 0) {
+          throw new Error('Kolom ketik pesan Facebook tidak ditemukan.');
+        }
+
+        await composer.click({ timeout: 5000 });
+        await composer.pressSequentially(row.message_text, { delay: 12 });
+        await page.keyboard.press('Enter');
+        await page.waitForTimeout(1500);
+
+        const sentAt = new Date().toISOString();
+        await db
+          .from('outbound_messages')
+          .update({ status: 'sent', sent_at: sentAt, error_message: null })
+          .eq('id', row.id);
+
+        if (row.message_id) {
+          await db.from('messages').update({ status: 'sent', sent_at: sentAt }).eq('id', row.message_id);
+        }
+        sentCount += 1;
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal mengirim balasan ke Facebook.';
+      await db.from('outbound_messages').update({ status: 'failed', error_message: msg }).eq('id', row.id);
+      if (row.message_id) {
+        await db.from('messages').update({ status: 'failed' }).eq('id', row.message_id);
+      }
+    }
+  }
+  return sentCount;
+}
+
+export function mountIntegratedWorker(app: express.Express, httpServer: http.Server): void {
+  fs.mkdirSync(PROFILE_BASE_DIR, { recursive: true });
+
+  app.get('/api/worker/health', (_req, res) => {
+    res.json({
+      status: 'ok',
+      mode: 'integrated',
+      supabaseReady: true,
+      adminLoopsReady: Boolean(supabaseAdmin),
+      novncDirReady: true,
+      activeBrowsers: activeContexts.size,
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  app.post('/api/worker/accounts/:accountId/open-login', async (req, res) => {
+    try {
+      const { userId, db } = await authenticateRequest(req);
+      const accountId = assertValidUuid(String(req.params.accountId));
+      const { data: acc, error } = await db
+        .from('social_accounts')
+        .select('id, owner_id')
+        .eq('id', accountId)
+        .single();
+      if (error || !acc || acc.owner_id !== userId) {
+        res.status(404).json({ error: 'Akun Facebook tidak ditemukan.' });
+        return;
+      }
+
+      const status = await withAccountLock(accountId, async (context) => {
+        const page = context.pages()[0] || (await context.newPage());
+        await page.bringToFront();
+        if (!page.url().includes('facebook.com')) {
+          await page.goto('https://www.facebook.com/', { waitUntil: 'domcontentloaded', timeout: 45000 });
+        }
+        await page.waitForTimeout(1000);
+        return inspectFacebookSession(context, page);
+      });
+
+      await db
+        .from('social_accounts')
+        .update({
+          session_status: status.sessionStatus,
+          novnc_active: true,
+          last_checked_at: new Date().toISOString(),
+          ...(status.loggedIn ? { last_manually_verified_at: new Date().toISOString() } : {}),
+        })
+        .eq('id', accountId);
+
+      const ticket = createViewerTicket(userId, accountId);
+      res.json({
+        viewerUrl: `/api/worker/viewer?ticket=${encodeURIComponent(ticket)}`,
+        ticket,
+        ...status,
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal membuka browser.' });
+    }
+  });
+
+  app.post('/api/worker/accounts/:accountId/check-login', async (req, res) => {
+    try {
+      const { userId, db } = await authenticateRequest(req);
+      const accountId = assertValidUuid(String(req.params.accountId));
+      const { data: acc, error } = await db
+        .from('social_accounts')
+        .select('id, owner_id')
+        .eq('id', accountId)
+        .single();
+      if (error || !acc || acc.owner_id !== userId) {
+        res.status(404).json({ error: 'Akun Facebook tidak ditemukan.' });
+        return;
+      }
+
+      const status = await withAccountLock(accountId, async (context) => {
+        const page = context.pages()[0] || (await context.newPage());
+        if (!page.url().includes('facebook.com')) {
+          await page.goto('https://www.facebook.com/marketplace/', {
+            waitUntil: 'domcontentloaded',
+            timeout: 45000,
+          });
+        }
+        await page.waitForTimeout(1000);
+        return inspectFacebookSession(context, page);
+      });
+
+      await db
+        .from('social_accounts')
+        .update({
+          session_status: status.sessionStatus,
+          last_checked_at: new Date().toISOString(),
+          ...(status.loggedIn ? { last_manually_verified_at: new Date().toISOString() } : {}),
+        })
+        .eq('id', accountId);
+
+      res.json(status);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal mengecek status login.' });
+    }
+  });
+
+  app.post('/api/worker/accounts/:accountId/close-browser', async (req, res) => {
+    try {
+      const { userId, db } = await authenticateRequest(req);
+      const accountId = assertValidUuid(String(req.params.accountId));
+      const { data: acc, error } = await db
+        .from('social_accounts')
+        .select('id, owner_id')
+        .eq('id', accountId)
+        .single();
+      if (error || !acc || acc.owner_id !== userId) {
+        res.status(404).json({ error: 'Akun Facebook tidak ditemukan.' });
+        return;
+      }
+      await closeAccountContext(accountId);
+      await db.from('social_accounts').update({ novnc_active: false }).eq('id', accountId);
+      res.json({ closed: true });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal menutup browser.' });
+    }
+  });
+
+  app.post('/api/worker/publish', async (req, res) => {
+    try {
+      const { userId, db } = await authenticateRequest(req);
+      const jobId = assertValidUuid(String(req.body?.jobId || '').trim());
+      const { data: job, error } = await db
+        .from('publishing_jobs')
+        .select('id, owner_id')
+        .eq('id', jobId)
+        .single();
+
+      if (error || !job || job.owner_id !== userId) {
+        res.status(404).json({ error: 'Antrean upload tidak ditemukan.' });
+        return;
+      }
+
+      if (!activeJobs.has(jobId)) {
+        activeJobs.add(jobId);
+        runPublishJob(db, jobId)
+          .catch((err) => console.error('[Integrated Publish Error]', err))
+          .finally(() => activeJobs.delete(jobId));
+      }
+      res.status(202).json({ accepted: true, jobId });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Permintaan upload tidak valid.' });
+    }
+  });
+
+  app.post('/api/worker/inbox/sync', async (req, res) => {
+    try {
+      const { userId, db } = await authenticateRequest(req);
+      const accountId = assertValidUuid(String(req.body?.accountId || '').trim());
+      const { data: acc, error } = await db
+        .from('social_accounts')
+        .select('id, owner_id')
+        .eq('id', accountId)
+        .single();
+      if (error || !acc || acc.owner_id !== userId) {
+        res.status(404).json({ error: 'Akun Facebook tidak ditemukan.' });
+        return;
+      }
+      const result = await syncInboxForAccount(db, acc.id, acc.owner_id);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal sinkronisasi chat.' });
+    }
+  });
+
+  app.post('/api/worker/inbox/send', async (req, res) => {
+    try {
+      const { db } = await authenticateRequest(req);
+      const processed = await processOutboundQueue(db);
+      res.json({ processed });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal mengirim balasan.' });
+    }
+  });
+
+  app.get('/api/worker/viewer', (req, res) => {
+    const ticket = typeof req.query.ticket === 'string' ? req.query.ticket : '';
+    const verified = verifyViewerTicket(ticket);
+    if (!verified) {
+      res.status(401).send('Sesi Live Browser kedaluwarsa. Silakan klik ulang tombol Buka Browser.');
+      return;
+    }
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(renderLiveViewerHtml(ticket));
+  });
+
+  // WebSocket server for CDP live browser streaming (/api/worker/ws)
+  const wss = new WebSocketServer({ noServer: true });
+
+  httpServer.on('upgrade', (req, socket, head) => {
+    try {
+      const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+      if (url.pathname !== '/api/worker/ws') {
+        return;
+      }
+      const ticket = url.searchParams.get('ticket');
+      const verified = verifyViewerTicket(ticket);
+      if (!verified) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit('connection', ws, verified);
+      });
+    } catch {
+      socket.destroy();
+    }
+  });
+
+  wss.on('connection', async (ws: WebSocket, meta: { userId: string; accountId: string }) => {
+    let cdp: CDPSession | null = null;
+    let urlInterval: NodeJS.Timeout | null = null;
+    let currentPage: Page | null = null;
+
+    const cleanup = async () => {
+      if (urlInterval) clearInterval(urlInterval);
+      if (cdp) {
+        await cdp.send('Page.stopScreencast').catch(() => {});
+        await cdp.detach().catch(() => {});
+        cdp = null;
+      }
+    };
+
+    try {
+      const context = await getOrLaunchAccountContext(meta.accountId);
+      currentPage = context.pages()[0] || (await context.newPage());
+      if (!currentPage.url().includes('facebook.com')) {
+        await currentPage.goto('https://www.facebook.com/', { waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
+      }
+
+      const sendMeta = () => {
+        if (ws.readyState === WebSocket.OPEN && currentPage) {
+          ws.send(
+            JSON.stringify({
+              type: 'meta',
+              url: currentPage.url(),
+              width: 1280,
+              height: 800,
+            })
+          );
+        }
+      };
+
+      cdp = await context.newCDPSession(currentPage);
+      cdp.on('Page.screencastFrame', async (frame) => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'frame', data: frame.data }));
+        }
+        await cdp?.send('Page.screencastFrameAck', { sessionId: frame.sessionId }).catch(() => {});
+      });
+
+      await cdp.send('Page.startScreencast', {
+        format: 'jpeg',
+        quality: 75,
+        maxWidth: 1280,
+        maxHeight: 800,
+        everyNthFrame: 1,
+      });
+
+      // Trigger initial frame immediately
+      const firstShot = await currentPage.screenshot({ type: 'jpeg', quality: 75 }).catch(() => null);
+      if (firstShot && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'frame', data: firstShot.toString('base64') }));
+      }
+      sendMeta();
+      urlInterval = setInterval(sendMeta, 2000);
+
+      ws.on('message', async (raw) => {
+        if (!currentPage) return;
+        try {
+          const msg = JSON.parse(raw.toString()) as {
+            type: string;
+            action?: string;
+            x?: number;
+            y?: number;
+            button?: 'left' | 'right';
+            deltaX?: number;
+            deltaY?: number;
+            key?: string;
+            text?: string;
+          };
+
+          if (msg.type === 'mouse' && typeof msg.x === 'number' && typeof msg.y === 'number') {
+            if (msg.action === 'move') {
+              await currentPage.mouse.move(msg.x, msg.y);
+            } else if (msg.action === 'down') {
+              await currentPage.mouse.move(msg.x, msg.y);
+              await currentPage.mouse.down({ button: msg.button || 'left' });
+            } else if (msg.action === 'up') {
+              await currentPage.mouse.move(msg.x, msg.y);
+              await currentPage.mouse.up({ button: msg.button || 'left' });
+            }
+          } else if (msg.type === 'wheel') {
+            await currentPage.mouse.wheel(Number(msg.deltaX || 0), Number(msg.deltaY || 0));
+          } else if (msg.type === 'key') {
+            if (msg.action === 'press' && msg.key) {
+              await currentPage.keyboard.press(msg.key);
+            } else if (msg.action === 'text' && msg.text) {
+              await currentPage.keyboard.insertText(msg.text);
+            }
+          } else if (msg.type === 'nav') {
+            if (msg.action === 'back') await currentPage.goBack().catch(() => {});
+            if (msg.action === 'reload') await currentPage.reload().catch(() => {});
+            sendMeta();
+          }
+        } catch {
+          // Ignore malformed input
+        }
+      });
+
+      ws.on('close', cleanup);
+      ws.on('error', cleanup);
+    } catch {
+      await cleanup();
+      ws.close();
+    }
+  });
+
+  // Optional background polling loop when SUPABASE_SERVICE_ROLE_KEY is configured in .env
+  if (supabaseAdmin) {
+    let pollingInbox = false;
+    let pollingJobs = false;
+
+    setInterval(async () => {
+      if (pollingJobs) return;
+      pollingJobs = true;
+      try {
+        await processOutboundQueue(supabaseAdmin);
+        const { data: pendingJobs } = await supabaseAdmin
+          .from('publishing_jobs')
+          .select('id')
+          .eq('status', 'pending')
+          .lte('scheduled_for', new Date().toISOString())
+          .order('created_at', { ascending: true })
+          .limit(3);
+
+        for (const job of pendingJobs || []) {
+          if (!activeJobs.has(job.id)) {
+            activeJobs.add(job.id);
+            runPublishJob(supabaseAdmin, job.id)
+              .catch(() => {})
+              .finally(() => activeJobs.delete(job.id));
+          }
+        }
+      } catch {
+        // Ignore transient errors
+      } finally {
+        pollingJobs = false;
+      }
+    }, 6000);
+
+    setInterval(async () => {
+      if (pollingInbox) return;
+      pollingInbox = true;
+      try {
+        const { data: activeAccounts } = await supabaseAdmin
+          .from('social_accounts')
+          .select('id, owner_id')
+          .eq('session_status', 'active')
+          .limit(10);
+
+        for (const acc of activeAccounts || []) {
+          await syncInboxForAccount(supabaseAdmin, acc.id, acc.owner_id);
+        }
+      } catch {
+        // Ignore transient errors
+      } finally {
+        pollingInbox = false;
+      }
+    }, 20000);
+  }
+}

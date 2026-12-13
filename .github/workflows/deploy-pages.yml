@@ -1,4 +1,4 @@
-name: Deploy Omni Command Center to GitHub Pages
+name: Deploy Omni Marketplace to GitHub Pages
 
 on:
   push:
@@ -34,8 +34,8 @@ jobs:
         env:
           VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
           VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+          VITE_WORKER_URL: ${{ secrets.VITE_WORKER_URL }}
           VITE_BASE_PATH: /${{ github.event.repository.name }}/
-          VITE_LOCAL_COMPANION_URL: http://127.0.0.1:47890
         run: npm run build
 
       - name: Upload GitHub Pages artifact
