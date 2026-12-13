@@ -1,33 +1,38 @@
 # OMNI MARKETPLACE — RENCANA ARSITEKTUR & IMPLEMENTASI
 
 ## Tujuan Utama
-Menyediakan dashboard operasional Facebook Marketplace yang bersih tanpa panduan bertele-tele, selalu ter-update otomatis baik versi PWA maupun dashboard web, mendukung penuh field dinamis tiap kategori Facebook Marketplace saat upload tunggal maupun upload massal XLS/XLSX/CSV terjadwal lintas akun, serta berjalan dengan humanifikasi browser lengkap:
+Menyediakan dashboard operasional Facebook Marketplace yang bersih, selalu ter-update otomatis (PWA & GitHub Pages), mendukung penuh field dinamis tiap kategori pada upload tunggal maupun upload massal XLS/XLSX/CSV terjadwal lintas akun, serta **melindungi sesi & cookies akun Facebook dari pemblokiran/checkpoint** melalui arsitektur Anti-Detect + Proxy + Humanifikasi menyeluruh.
 
-1. **GitHub Pages Stabil & Auto-Update PWA + Dashboard**:
-   - Workflow `.github/workflows/deploy-pages.yml` diperbaiki agar tidak gagal saat `package-lock.json` belum ada (menghapus `cache: "npm"` dan fallback otomatis `npm ci` → `npm install --no-audit --no-fund`) serta memverifikasi `dist/index.html` tidak mengandung `/src/main.tsx` sebelum upload artifact Pages.
-   - `index.html` memakai `%BASE_URL%` untuk ikon (`apple-touch-icon.png`, `icon.svg`), sedangkan `vite.config.ts` mengaktifkan `base`, `dist/404.html`, `dist/.nojekyll`, dan `dist/version.json`.
-   - Auto-update otomatis tanpa reload berulang (`src/lib/pwaAutoUpdate.ts` + Workbox `skipWaiting: true`, `clientsClaim: true`, `cleanupOutdatedCaches: true`): memeriksa pembaruan Service Worker & `version.json` saat app aktif/online/berkala, lalu me-reload halaman secara aman begitu versi baru siap.
+---
 
-2. **Field Dinamis Tiap Kategori Facebook Marketplace (`src/lib/marketplaceCategories.ts`, Migrasi `005_category_attributes.sql`)**:
-   - Penambahan kolom `attributes JSONB` di tabel `products` dan `listings`.
-   - Pemetaan skema field nyata per kategori Facebook Marketplace (`id_ID`), termasuk rute khusus FB:
-     - `/marketplace/create/vehicle` (**Kendaraan**): `jenis_kendaraan`, `tahun`, `merek`, `model`, `jarak_tempuh`, `transmisi`, `bahan_bakar`, `warna_eksterior`, `warna_interior`, `kondisi_kendaraan` (tanpa dropdown Kondisi umum).
-     - `/marketplace/create/rental` (**Properti & Sewa**): `tipe_iklan`, `jenis_properti`, `kamar_tidur`, `kamar_mandi`, `luas_m2`, `perabotan`.
-     - `/marketplace/create/item` (**Elektronik**, **Pakaian**, **Barang Rumah Tangga**, **Alat Kantor**, **Alat Musik**, **Hobi**, **Peralatan Olahraga**, **Perlengkapan Renovasi Rumah**, **Taman & Outdoor**, **Mainan & Game**, **Keluarga**, **Kebutuhan Hewan Peliharaan**, **Hiburan**, **Iklan Baris**, **Barang Gratis**, **Lainnya**): field dinamis seperti `merek`, `model`, `warna`, `kapasitas_penyimpanan`, `ukuran`, `bahan`, `target_pengguna`, `platform`, plus `ketersediaan` & `tag_produk`.
-   - Worker (`server/integratedWorker.ts` & `worker/src/marketplaceUploader.ts`) mengarahkan browser ke rute FB yang sesuai dan mengisi seluruh field dinamis + SKU secara terhumanisasi.
+## Analisis Akar Masalah & Rencana Penyelesaian
 
-3. **Upload Massal & Terjadwal XLS/XLSX/CSV (`src/lib/marketplaceImport.ts`, `src/components/BulkXlsModal.tsx`)**:
-   - Template `.xlsx` 4 sheet (`Produk`, `Media_Base64`, `Field_Kategori`, `Referensi`) sehingga agen AI lokal maupun operator dapat melihat daftar field spesifik tiap kategori secara langsung.
-   - Mendukung kolom atribut eksplisit (`merek`, `model`, `tahun`, `transmisi`, `ukuran`, dll.) maupun `spesifikasi_json` dalam satu sel, target multi-akun (`akun_fb`), jadwal + jeda natural (`jadwal_upload`, `jeda_menit`), serta pemetaan gambar via Supabase Storage Bucket, Google Drive, maupun Base64 (`ref:<kode_gambar>` atau inline).
+### 1. GitHub Pages Putih & Kegagalan Build Actions (`npm ci EUSAGE`)
+- **Akar Masalah**: `deploy-pages.yml` menjalankan `npm ci` yang langsung gagal (`Missing: xlsx@0.18.5 from lock file`) ketika `package-lock.json` di GitHub belum sinkron dengan `package.json`, sehingga GitHub Pages terus menyajikan branch mentah/halaman putih.
+- **Solusi**: Memperbarui `.github/workflows/deploy-pages.yml` agar selalu menjalankan `npm install --no-audit --no-fund`, memastikan `vite.config.ts` menghasilkan `dist/.nojekyll`, `dist/404.html`, dan `dist/version.json`, serta memakai `%BASE_URL%` di `index.html` dengan `setupAutoUpdate()` di `src/main.tsx`.
 
-4. **Keamanan Cookies & Konverter JSON (`src/components/FacebookAccountsView.tsx`, `server/cookieVault.ts`)**:
-   - Tombol **Konversi ke JSON** langsung di sisi klien pada modal *Login via Cookies* agar format tabel Chrome DevTools TSV / Header dapat diubah menjadi JSON rapi secara lokal sebelum diimpor sendiri oleh pengguna.
+### 2. Mengapa Cookies Facebook Cepat Diblokir & Cara Mengatasinya
+Berdasarkan audit mendalam kode worker & sistem deteksi anti-bot Meta (`bd.js` / `fb_dtsg` / TLS-IP-Session consistency):
+1. **Polling Inbox Agresif Tiap 20 Detik (`integratedWorker.ts`)**: Sebelumnya background loop membuka `/marketplace/inbox` setiap **20 detik** dari IP datacenter Google Cloud — pola robot paling fatal bagi Meta.
+   - *Solusi*: Jeda polling diperpanjang menjadi **10 menit (600.000 ms)**, melewati akun yang sedang masa jeda (`cooldown_until`), dan menonaktifkan polling otomatis tanpa proxy pada *Mode Aman*.
+2. **Sidik Jari Browser Tidak Konsisten & Kebocoran CDP**: Sebelumnya worker memakai `chromium_headless_shell`, UA palsu `Chrome/131 Windows` di atas binary `Chrome/160 Linux` (kontradiksi `Sec-CH-UA` vs `User-Agent` vs `navigator.platform`), viewport `1024x680` yang tidak cocok dengan cookie `wd=1187x989`, serta `page.waitForTimeout` via CDP.
+   - *Solusi*: Arsitektur **Dual-Tier Stealth Engine** (`server/browserEngine.ts` & `server/humanize.ts`):
+     - **Tier 1 — CloakBrowser**: Menggunakan binary Chromium C++-patched CloakBrowser (`humanize: true`, `--fingerprint=<seed>`) saat `CLOAKBROWSER_LICENSE_KEY` (tersedia gratis di `cloakbrowser.dev/free`) atau `CLOAKBROWSER_BINARY_PATH` dikonfigurasi via `.env` atau modal UI.
+     - **Tier 2 — Patchright + CloakHuman (Aktif Otomatis Tanpa Lisensi)**: Menggunakan `patchright` (memutus kebocoran CDP `Runtime.enable`) di atas binary Chromium penuh (`--headless=new`), dikombinasikan dengan modul kurva Bezier `cloakbrowser/human`, User-Agent asli yang selaras OS + versi Chrome, sinkronisasi viewport dari cookie `wd`, pemblokiran kebocoran WebRTC UDP lokal, serta spoofing WebGL (`Intel UHD 630`) + Canvas deterministik berbasis `fingerprint_seed` per akun.
+3. **IP Datacenter Cloud & Ketidaksesuaian Geografis/Timezone**: Login cookies dari IP rumah Indonesia lalu dipakai dari IP datacenter AS memicu checkpoint instan.
+   - *Solusi*: **Live Proxy Hunter + Penyelarasan Zona Waktu/Bahasa Otomatis** (`server/proxyManager.ts`, migrasi `006_anti_detect_proxies.sql`):
+     - Dukungan mode `Auto Proxy Gratis` (pencarian multi-sumber: Proxifly, GeoNode, ProxyScrape, Monosans, Vakhov, TheSpeedX dengan pre-filter TCP cepat, validasi HTTPS + akses `facebook.com`, serta deteksi ISP/Residensial vs Datacenter melalui IP exit aktual), `Proxy Manual` (HTTP/SOCKS5 residensial), dan `Direct`.
+     - Penyelarasan otomatis `locale` & `timezoneId` browser sesuai negara exit IP proxy.
+     - Perlindungan SSRF ketat (memblokir host lokal/privat `127.0.0.1`, `10.*`, `192.168.*`, `169.254.*`) & penyembunyian kata sandi proxy di response API.
+4. **Perlindungan Ritme Operasional**: Batas upload harian per akun (`daily_publish_limit`, default `5`), `cooldown_until` otomatis 2 jam jika terjadi checkpoint, dan pemanasan (*warm-up*) beranda Facebook natural sebelum upload.
+5. **Jalur Standalone Worker Lokal (`/worker/`)**: Opsi menjalankan worker Playwright/Chromium di perangkat lokal operator (memakai IP residensial/Seluler Indonesia asli $0) sambil tetap terhubung ke dashboard GitHub Pages melalui Supabase.
 
 ---
 
 ## Rencana & Tahapan Kerja
 
-- [x] **Tahap 1 — Migrasi & Perbaikan GitHub Pages + Auto-Update**: Sinkronisasi workflow `deploy-pages.yml`, `%BASE_URL%`, `.nojekyll`, `404.html`, `version.json`, serta `setupAutoUpdate()` di `src/main.tsx`.
-- [x] **Tahap 2 — Skema Field Dinamis Tiap Kategori & Migrasi DB `005`**: Buat `marketplaceCategories.ts` + kolom `attributes JSONB` di `products` & `listings` Supabase.
-- [x] **Tahap 3 — Pembaruan UI Clean, Template 4-Sheet XLS, & Worker Multi-Rute**: Form produk dinamis, importer & template `Field_Kategori`, worker `/item` / `/vehicle` / `/rental`, dan tombol `Konversi ke JSON` pada modal cookies.
-- [x] **Tahap 4 — Verifikasi Nyata End-to-End (`aboremosdra@gmail.com`)**: Uji 17 unit test, uji render GitHub Pages `/fb/` + `version.json` + SPA fallback, uji tombol `Konversi ke JSON`, uji UI form dinamis kategori, uji download template 4 sheet, serta uji import `.xlsx` Kendaraan + gambar Base64 → bucket & DB `attributes`.
+- [x] **Tahap 1 — GitHub Actions & Pages Auto-Update**: Perbaikan `.github/workflows/deploy-pages.yml` (`npm install`), verifikasi build `VITE_BASE_PATH=/fb/`, `.nojekyll`, `404.html`, `version.json`, dan `setupAutoUpdate()`.
+- [x] **Tahap 2 — Skema Database & Keamanan Anti-Blok (`006_anti_detect_proxies.sql`)**: Penambahan kolom proxy, engine stealth, `fingerprint_seed`, `viewport_width/height`, `safe_mode`, `daily_publish_limit`, `cooldown_until`, dan `last_warmup_at` pada PostgreSQL live.
+- [x] **Tahap 3 — Engine CloakBrowser / Patchright + CloakHuman & Proxy Hunter**: Implementasi `server/browserEngine.ts`, `server/proxyManager.ts`, pembaruan `server/humanize.ts`, `server/integratedWorker.ts`, serta `worker/src/*`.
+- [x] **Tahap 4 — UI Clean Modal `Anti-Blok & Proxy`**: Penambahan tombol & modal pengaturan Proxy/Auto-Finder/CloakBrowser Key/Mode Aman di `FacebookAccountsView.tsx`.
+- [x] **Tahap 5 — Verifikasi Nyata End-to-End (`aboremosdra@gmail.com`)**: Uji unit test, fingerprint main-world browser, API + UI Proxy Discovery & Tes Proxy, penyimpanan pengaturan ke PostgreSQL, build GitHub Pages `/fb/`, serta compile & lint penuh.

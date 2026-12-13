@@ -32,11 +32,28 @@ export function resolveProfileDir(accountId: string): string {
   return resolved;
 }
 
+function buildWorkerProxyOption(rawUrl: string | null | undefined) {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(/^[a-z0-9]+:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`);
+    const proto = parsed.protocol.replace(':', '').toLowerCase();
+    if (!['http', 'https', 'socks4', 'socks5'].includes(proto)) return undefined;
+    const port = parsed.port || (proto === 'https' ? '443' : proto === 'http' ? '8080' : '1080');
+    return {
+      server: `${parsed.protocol}//${parsed.hostname}:${port}`,
+      ...(parsed.username ? { username: decodeURIComponent(parsed.username) } : {}),
+      ...(parsed.password ? { password: decodeURIComponent(parsed.password) } : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 export async function getOrLaunchAccountContext(accountId: string): Promise<BrowserContext> {
   const existing = activeContexts.get(accountId);
   if (existing) {
     try {
-      // Check if context is still alive
       existing.context.pages();
       existing.lastActiveAt = Date.now();
       return existing.context;
@@ -45,22 +62,60 @@ export async function getOrLaunchAccountContext(accountId: string): Promise<Brow
     }
   }
 
+  let proxyUrl: string | null = null;
+  let proxyMode = 'auto';
+  let locale = 'id-ID';
+  let timezoneId = 'Asia/Jakarta';
+  let seed = 424242;
+  let winW = 1366;
+  let winH = 860;
+
+  if (supabaseAdmin) {
+    const { data } = await supabaseAdmin
+      .from('social_accounts')
+      .select(
+        'proxy_url, proxy_mode, proxy_locale, proxy_timezone, fingerprint_seed, viewport_width, viewport_height'
+      )
+      .eq('id', accountId)
+      .maybeSingle();
+    if (data) {
+      proxyMode = data.proxy_mode || 'auto';
+      proxyUrl = proxyMode === 'direct' ? null : data.proxy_url || null;
+      locale = data.proxy_locale || 'id-ID';
+      timezoneId = data.proxy_timezone || 'Asia/Jakarta';
+      seed = data.fingerprint_seed || 424242;
+      winW = Math.max(1024, Math.min(1920, data.viewport_width || 1366));
+      winH = Math.max(680, Math.min(1200, data.viewport_height || 860));
+    }
+  }
+
   const profileDir = resolveProfileDir(accountId);
   const hasDisplay = Boolean(process.env.DISPLAY);
   const useHeadless = config.headless || !hasDisplay;
+  const proxyOption = buildWorkerProxyOption(proxyUrl);
 
   const context = await chromium.launchPersistentContext(profileDir, {
-    headless: useHeadless,
-    locale: 'id-ID',
-    timezoneId: 'Asia/Jakarta',
-    viewport: { width: 1366, height: 860 },
+    headless: false,
+    locale,
+    timezoneId,
+    viewport: null,
+    ...(proxyOption ? { proxy: proxyOption } : {}),
+    ignoreDefaultArgs: ['--enable-automation'],
     args: [
+      ...(useHeadless ? ['--headless=new'] : []),
       '--no-sandbox',
       '--disable-dev-shm-usage',
       '--disable-blink-features=AutomationControlled',
-      '--window-size=1366,860',
+      `--lang=${locale}`,
+      `--window-size=${winW},${winH}`,
+      '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+      '--enforce-webrtc-ip-permission-check',
     ],
   });
+
+  await context
+    .addInitScript(`(() => { try { Object.defineProperty(navigator, 'webdriver', { get: () => undefined }); const s = ${seed}; const orig = CanvasRenderingContext2D.prototype.getImageData; CanvasRenderingContext2D.prototype.getImageData = function(x,y,w,h){ const d = orig.apply(this, arguments); if(w>8&&h>8&&d?.data?.length>=16){ const i=(s%7)*4; d.data[i]=d.data[i]^1; } return d; }; } catch {} })();`)
+    .catch(() => {});
 
   context.on('close', () => {
     activeContexts.delete(accountId);

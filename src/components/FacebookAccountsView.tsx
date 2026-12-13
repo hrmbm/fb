@@ -2,11 +2,14 @@ import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
   Cookie,
+  Globe,
   LogIn,
   Monitor,
   Plus,
   RefreshCw,
+  Search,
   ShieldAlert,
+  ShieldCheck,
   Trash2,
   Upload,
   X,
@@ -16,8 +19,16 @@ import type { SocialAccountRow } from '../types/workspace';
 import {
   checkRemoteLoginStatus,
   clearFacebookCookies,
+  discoverFreeProxies,
+  getAntiDetectStatus,
   importFacebookCookies,
   openRemoteLoginBrowser,
+  saveAccountAntiDetect,
+  saveCloakBrowserKey,
+  testCustomProxy,
+  type AntiDetectEngineStatus,
+  type DiscoveredProxyItem,
+  type ProxyTestResponse,
 } from '../lib/workerClient';
 
 interface FacebookAccountsViewProps {
@@ -55,6 +66,23 @@ export const FacebookAccountsView: React.FC<FacebookAccountsViewProps> = ({
   const [importingCookies, setImportingCookies] = useState(false);
   const [clearingCookies, setClearingCookies] = useState(false);
   const [cookieError, setCookieError] = useState<string | null>(null);
+
+  const [shieldModalAcc, setShieldModalAcc] = useState<SocialAccountRow | null>(null);
+  const [engineStatus, setEngineStatus] = useState<AntiDetectEngineStatus | null>(null);
+  const [proxyMode, setProxyMode] = useState<'auto' | 'manual' | 'direct'>('auto');
+  const [proxyUrlInput, setProxyUrlInput] = useState('');
+  const [proxyCountry, setProxyCountry] = useState('ID');
+  const [browserEngine, setBrowserEngine] = useState<'auto' | 'cloakbrowser' | 'patchright'>('auto');
+  const [safeMode, setSafeMode] = useState(true);
+  const [dailyLimit, setDailyLimit] = useState(5);
+  const [cloakKeyInput, setCloakKeyInput] = useState('');
+  const [savingCloakKey, setSavingCloakKey] = useState(false);
+  const [discoveringProxies, setDiscoveringProxies] = useState(false);
+  const [discoveredProxies, setDiscoveredProxies] = useState<DiscoveredProxyItem[]>([]);
+  const [testingProxy, setTestingProxy] = useState(false);
+  const [proxyTestResult, setProxyTestResult] = useState<ProxyTestResponse | null>(null);
+  const [savingShield, setSavingShield] = useState(false);
+  const [shieldError, setShieldError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!initialCookieAccountId) return;
@@ -259,6 +287,114 @@ export const FacebookAccountsView: React.FC<FacebookAccountsViewProps> = ({
     }
   };
 
+  const openShieldModal = async (acc: SocialAccountRow) => {
+    setShieldModalAcc(acc);
+    setProxyMode(acc.proxy_mode || 'auto');
+    setProxyUrlInput(acc.proxy_url || '');
+    setProxyCountry(acc.proxy_country || 'ID');
+    setBrowserEngine(acc.browser_engine || 'auto');
+    setSafeMode(acc.safe_mode !== false);
+    setDailyLimit(acc.daily_publish_limit || 5);
+    setProxyTestResult(null);
+    setDiscoveredProxies([]);
+    setShieldError(null);
+    try {
+      const status = await getAntiDetectStatus(workerUrl, accessToken);
+      setEngineStatus(status);
+    } catch {
+      // Optional status fetch
+    }
+  };
+
+  const handleDiscoverProxies = async () => {
+    setDiscoveringProxies(true);
+    setShieldError(null);
+    try {
+      const res = await discoverFreeProxies(workerUrl, accessToken, [proxyCountry || 'ID', 'SG', 'MY']);
+      setDiscoveredProxies(res.proxies || []);
+      if (!res.proxies || res.proxies.length === 0) {
+        setShieldError('Belum ada proxy publik aktif yang merespons. Coba lagi atau masukkan proxy manual.');
+      }
+    } catch (err) {
+      setShieldError(err instanceof Error ? err.message : 'Gagal mencari proxy gratis.');
+    } finally {
+      setDiscoveringProxies(false);
+    }
+  };
+
+  const handleTestProxy = async () => {
+    if (!proxyUrlInput.trim()) {
+      setShieldError('Masukkan URL proxy terlebih dahulu untuk diuji.');
+      return;
+    }
+    setTestingProxy(true);
+    setShieldError(null);
+    setProxyTestResult(null);
+    try {
+      const res = await testCustomProxy(workerUrl, accessToken, proxyUrlInput.trim());
+      setProxyTestResult(res);
+      if (res.country) setProxyCountry(res.country);
+    } catch (err) {
+      setShieldError(err instanceof Error ? err.message : 'Gagal menguji proxy.');
+    } finally {
+      setTestingProxy(false);
+    }
+  };
+
+  const handleSaveCloakKey = async () => {
+    setSavingCloakKey(true);
+    setShieldError(null);
+    try {
+      const res = await saveCloakBrowserKey(workerUrl, accessToken, cloakKeyInput.trim());
+      setEngineStatus(res);
+      setCloakKeyInput('');
+      setSuccessMsg(
+        res.cloakBrowserConfigured
+          ? 'CloakBrowser aktif sebagai engine utama.'
+          : 'Kunci CloakBrowser dikosongkan.'
+      );
+    } catch (err) {
+      setShieldError(err instanceof Error ? err.message : 'Gagal menyimpan kunci CloakBrowser.');
+    } finally {
+      setSavingCloakKey(false);
+    }
+  };
+
+  const handleSaveShield = async (
+    e?: React.FormEvent,
+    opts?: { resetCooldown?: boolean; regenerateSeed?: boolean; overrideProxyUrl?: string }
+  ) => {
+    e?.preventDefault();
+    if (!shieldModalAcc) return;
+    setSavingShield(true);
+    setShieldError(null);
+    try {
+      const finalProxyUrl =
+        opts?.overrideProxyUrl !== undefined ? opts.overrideProxyUrl : proxyMode === 'direct' ? '' : proxyUrlInput.trim();
+      await saveAccountAntiDetect(workerUrl, accessToken, shieldModalAcc.id, {
+        proxyMode,
+        proxyUrl: finalProxyUrl,
+        proxyCountry,
+        browserEngine,
+        safeMode,
+        dailyPublishLimit: dailyLimit,
+        resetCooldown: opts?.resetCooldown,
+        regenerateSeed: opts?.regenerateSeed,
+      });
+      await onRefresh();
+      if (!opts?.resetCooldown && !opts?.regenerateSeed) {
+        setShieldModalAcc(null);
+        setSuccessMsg(`Pengaturan Anti-Blok & Proxy untuk "${shieldModalAcc.account_name}" disimpan.`);
+      } else {
+        setSuccessMsg(`Sidik jari / jeda akun "${shieldModalAcc.account_name}" diperbarui.`);
+      }
+    } catch (err) {
+      setShieldError(err instanceof Error ? err.message : 'Gagal menyimpan pengaturan anti-blok.');
+    } finally {
+      setSavingShield(false);
+    }
+  };
+
   const handleDelete = async (acc: SocialAccountRow) => {
     setBusyId(acc.id);
     setErrorMsg(null);
@@ -356,19 +492,37 @@ export const FacebookAccountsView: React.FC<FacebookAccountsViewProps> = ({
                   </div>
                   <div className="flex flex-wrap items-center gap-x-2 text-xs text-slate-500">
                     <span>{acc.location || 'Lokasi belum diatur'}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-medium text-slate-700">
+                      {acc.proxy_mode === 'direct'
+                        ? 'Direct'
+                        : acc.proxy_exit_ip
+                        ? `Proxy ${acc.proxy_country || 'ID'} (${acc.proxy_exit_ip})`
+                        : acc.proxy_url
+                        ? `Proxy ${acc.proxy_country || 'ID'}`
+                        : 'Auto Proxy'}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      {acc.browser_engine === 'cloakbrowser'
+                        ? 'CloakBrowser'
+                        : acc.browser_engine === 'patchright'
+                        ? 'Patchright Stealth'
+                        : 'Auto Stealth'}
+                    </span>
                     {acc.has_saved_cookies && (
                       <>
                         <span aria-hidden="true">·</span>
                         <span className="font-medium text-slate-700">
-                          Cookies persisten tersimpan ({acc.login_method === 'cookies' ? 'via Cookies' : 'via Browser'})
+                          Cookies tersimpan
                         </span>
                       </>
                     )}
-                    {acc.last_manually_verified_at && (
+                    {acc.cooldown_until && Date.parse(acc.cooldown_until) > Date.now() && (
                       <>
                         <span aria-hidden="true">·</span>
-                        <span className="font-mono tabular-nums">
-                          Terverifikasi {new Date(acc.last_manually_verified_at).toLocaleString('id-ID')}
+                        <span className="font-medium text-amber-700">
+                          Jeda s/d {new Date(acc.cooldown_until).toLocaleTimeString('id-ID')}
                         </span>
                       </>
                     )}
@@ -398,6 +552,16 @@ export const FacebookAccountsView: React.FC<FacebookAccountsViewProps> = ({
                   >
                     <Cookie className="h-3.5 w-3.5" />
                     Login via Cookies
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => openShieldModal(acc)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                    Anti-Blok & Proxy
                   </button>
 
                   <button
@@ -600,6 +764,277 @@ export const FacebookAccountsView: React.FC<FacebookAccountsViewProps> = ({
                   className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50"
                 >
                   {importingCookies ? 'Memverifikasi Cookies...' : 'Simpan & Hubungkan'}
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {shieldModalAcc && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4 overflow-y-auto">
+          <form
+            onSubmit={(e) => handleSaveShield(e)}
+            className="my-auto w-full max-w-2xl rounded-xl border border-slate-200 bg-white p-6 space-y-5 max-h-[90vh] overflow-y-auto"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 min-w-0">
+                <ShieldCheck className="h-4 w-4 text-slate-900 shrink-0" />
+                <h2 className="text-base font-semibold text-slate-900 truncate">
+                  Anti-Blok & Proxy · {shieldModalAcc.account_name}
+                </h2>
+              </div>
+              <button
+                type="button"
+                aria-label="Tutup pengaturan anti-blok"
+                onClick={() => setShieldModalAcc(null)}
+                className="rounded p-1 text-slate-400 hover:text-slate-700"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-3">
+              <div>
+                <label htmlFor="shield-proxy-mode" className="block text-xs font-medium text-slate-700">
+                  Mode Jaringan / Proxy
+                </label>
+                <select
+                  id="shield-proxy-mode"
+                  value={proxyMode}
+                  onChange={(e) => setProxyMode(e.target.value as 'auto' | 'manual' | 'direct')}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs focus:border-slate-900 focus:outline-none"
+                >
+                  <option value="auto">Auto Proxy Gratis (ID/SG)</option>
+                  <option value="manual">Proxy Manual (HTTP/SOCKS5)</option>
+                  <option value="direct">Direct (Tanpa Proxy)</option>
+                </select>
+              </div>
+
+              <div>
+                <label htmlFor="shield-proxy-country" className="block text-xs font-medium text-slate-700">
+                  Negara & Zona Waktu
+                </label>
+                <select
+                  id="shield-proxy-country"
+                  value={proxyCountry}
+                  onChange={(e) => setProxyCountry(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs focus:border-slate-900 focus:outline-none"
+                >
+                  <option value="ID">Indonesia (Asia/Jakarta)</option>
+                  <option value="SG">Singapura (Asia/Singapore)</option>
+                  <option value="MY">Malaysia (Asia/Kuala_Lumpur)</option>
+                  <option value="US">Amerika Serikat</option>
+                </select>
+              </div>
+
+              <div>
+                <label htmlFor="shield-engine" className="block text-xs font-medium text-slate-700">
+                  Engine Anti-Detect
+                </label>
+                <select
+                  id="shield-engine"
+                  value={browserEngine}
+                  onChange={(e) => setBrowserEngine(e.target.value as 'auto' | 'cloakbrowser' | 'patchright')}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs focus:border-slate-900 focus:outline-none"
+                >
+                  <option value="auto">
+                    Auto ({engineStatus?.cloakBrowserConfigured ? 'CloakBrowser' : 'Patchright + CloakHuman'})
+                  </option>
+                  <option value="cloakbrowser">CloakBrowser (108 Patch C++)</option>
+                  <option value="patchright">Patchright + CloakHuman</option>
+                </select>
+              </div>
+            </div>
+
+            {proxyMode !== 'direct' && (
+              <div className="space-y-3 rounded-lg border border-slate-200 bg-slate-50 p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label htmlFor="shield-proxy-url" className="text-xs font-medium text-slate-700">
+                    URL Proxy (SOCKS5 / HTTP)
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={testingProxy || discoveringProxies}
+                      onClick={handleTestProxy}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                    >
+                      <Globe className="h-3.5 w-3.5" />
+                      {testingProxy ? 'Menguji...' : 'Tes Proxy'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={discoveringProxies || testingProxy}
+                      onClick={handleDiscoverProxies}
+                      className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-2.5 py-1 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      <Search className="h-3.5 w-3.5" />
+                      {discoveringProxies ? 'Mencari & Menguji...' : 'Cari Proxy Gratis'}
+                    </button>
+                  </div>
+                </div>
+
+                <input
+                  id="shield-proxy-url"
+                  type="text"
+                  value={proxyUrlInput}
+                  onChange={(e) => setProxyUrlInput(e.target.value)}
+                  placeholder="Contoh: socks5://103.76.149.140:1080 atau http://user:pass@host:8080"
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+                />
+
+                {proxyTestResult && (
+                  <div
+                    className={`rounded-lg border px-3 py-2 text-xs ${
+                      proxyTestResult.ok && proxyTestResult.fbReachable
+                        ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                        : 'border-amber-200 bg-amber-50 text-amber-800'
+                    }`}
+                  >
+                    {proxyTestResult.ok ? (
+                      <span>
+                        IP Keluar: <strong className="font-mono">{proxyTestResult.exitIp || '-'}</strong> ·{' '}
+                        {proxyTestResult.country || '-'} · {proxyTestResult.isp || '-'} ·{' '}
+                        {proxyTestResult.isResidential ? 'ISP/Residensial' : 'Datacenter'} · FB{' '}
+                        {proxyTestResult.fbReachable ? 'OK' : 'Lambat/Terbatas'} · {proxyTestResult.latencyMs}ms
+                      </span>
+                    ) : (
+                      <span>{proxyTestResult.error || 'Proxy gagal terhubung.'}</span>
+                    )}
+                  </div>
+                )}
+
+                {discoveredProxies.length > 0 && (
+                  <div className="max-h-48 overflow-y-auto divide-y divide-slate-200 rounded-lg border border-slate-200 bg-white">
+                    {discoveredProxies.map((item) => (
+                      <div
+                        key={item.proxyUrl}
+                        className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-mono text-slate-900 truncate">{item.proxyUrl}</div>
+                          <div className="text-[11px] text-slate-500 truncate">
+                            {item.country} · {item.isp} ·{' '}
+                            {item.isResidential ? 'ISP/Residensial' : 'Hosting'} ·{' '}
+                            {item.fbReachable ? 'FB OK' : 'No FB'} · {item.latencyMs}ms
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setProxyUrlInput(item.proxyUrl);
+                            setProxyCountry(item.country);
+                            setProxyMode('manual');
+                          }}
+                          className="shrink-0 rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-800 hover:bg-slate-100"
+                        >
+                          Pakai
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label htmlFor="shield-daily-limit" className="block text-xs font-medium text-slate-700">
+                  Batas Upload Aman per Hari
+                </label>
+                <input
+                  id="shield-daily-limit"
+                  type="number"
+                  min={1}
+                  max={50}
+                  value={dailyLimit}
+                  onChange={(e) => setDailyLimit(Math.max(1, Number(e.target.value) || 5))}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-xs focus:border-slate-900 focus:outline-none"
+                />
+              </div>
+
+              <div className="flex items-end">
+                <label className="flex w-full cursor-pointer items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-800">
+                  <input
+                    type="checkbox"
+                    checked={safeMode}
+                    onChange={(e) => setSafeMode(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-300 text-slate-900"
+                  />
+                  <span>Mode Aman Anti-Blok (Warmup & Anti-Polling)</span>
+                </label>
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-slate-200 p-3.5 space-y-2">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-medium text-slate-700">CloakBrowser License Key (Opsional)</span>
+                <span className="text-[11px] text-slate-500">
+                  Status: {engineStatus?.cloakBrowserConfigured ? 'Aktif' : 'Mode Patchright + CloakHuman'}
+                </span>
+              </div>
+              <div className="flex gap-2">
+                <input
+                  type="password"
+                  value={cloakKeyInput}
+                  onChange={(e) => setCloakKeyInput(e.target.value)}
+                  placeholder="cb_..."
+                  className="flex-1 rounded-lg border border-slate-300 px-3 py-1.5 font-mono text-xs focus:border-slate-900 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={savingCloakKey || !cloakKeyInput.trim()}
+                  onClick={handleSaveCloakKey}
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  {savingCloakKey ? 'Menyimpan...' : 'Aktifkan Key'}
+                </button>
+              </div>
+            </div>
+
+            {shieldError && (
+              <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                {shieldError}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={savingShield}
+                  onClick={() => handleSaveShield(undefined, { regenerateSeed: true })}
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  Acak Sidik Jari Baru
+                </button>
+                {shieldModalAcc.cooldown_until && (
+                  <button
+                    type="button"
+                    disabled={savingShield}
+                    onClick={() => handleSaveShield(undefined, { resetCooldown: true })}
+                    className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-50"
+                  >
+                    Reset Jeda
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShieldModalAcc(null)}
+                  className="rounded-lg border border-slate-300 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingShield}
+                  className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+                >
+                  {savingShield ? 'Menyimpan...' : 'Simpan Pengaturan'}
                 </button>
               </div>
             </div>

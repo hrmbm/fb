@@ -16,7 +16,7 @@ export const config = {
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean),
-  inboxPollIntervalMs: Math.max(8000, Number(process.env.INBOX_POLL_INTERVAL_MS || 15000)),
+  inboxPollIntervalMs: Math.max(60000, Number(process.env.INBOX_POLL_INTERVAL_MS || 600000)),
   headless: process.env.HEADLESS === 'true',
 };
 

@@ -5,7 +5,7 @@ import path from 'node:path';
 import type http from 'node:http';
 import type express from 'express';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
-import { chromium, type BrowserContext, type CDPSession, type Page } from 'playwright';
+import type { BrowserContext, CDPSession, Page } from 'playwright';
 import { WebSocketServer, WebSocket } from 'ws';
 import { renderLiveViewerHtml } from './liveViewerHtml.js';
 import {
@@ -15,15 +15,28 @@ import {
   saveEncryptedAccountCookies,
 } from './cookieVault.js';
 import {
-  DEFAULT_DESKTOP_USER_AGENT,
   humanBetween,
   humanClickLocator,
   humanPause,
   humanScroll,
   humanSleep,
   humanTypeLocator,
-  STEALTH_INIT_SCRIPT,
 } from './humanize.js';
+import {
+  extractViewportFromCookies,
+  getAntiDetectEngineStatus,
+  launchStealthPersistentContext,
+  setRuntimeCloakBrowserKey,
+  type PreferredEngine,
+} from './browserEngine.js';
+import {
+  countryToLocaleTimezone,
+  discoverFreeProxies,
+  ensureWorkingProxyForAccount,
+  maskProxyUrl,
+  testProxyConnection,
+  validateProxyUrl,
+} from './proxyManager.js';
 import {
   COMMON_MARKETPLACE_FIELDS,
   getCategorySchema,
@@ -155,12 +168,17 @@ async function authenticateRequest(req: express.Request): Promise<AuthResult> {
 }
 
 const activeContexts = new Map<string, BrowserContext>();
+const activeContextMeta = new Map<string, { engineUsed: string; proxyUrl: string | null }>();
 const contextLocks = new Map<string, Promise<unknown>>();
 const activeJobs = new Set<string>();
 const activeViewerCounts = new Map<string, number>();
 const lastPublishByAccount = new Map<string, number>();
 
-async function withAccountLock<T>(accountId: string, fn: (ctx: BrowserContext) => Promise<T>): Promise<T> {
+async function withAccountLock<T>(
+  accountId: string,
+  fn: (ctx: BrowserContext) => Promise<T>,
+  dbOverride?: SupabaseClient
+): Promise<T> {
   const prev = contextLocks.get(accountId) || Promise.resolve();
   let release!: () => void;
   const next = new Promise<void>((resolve) => {
@@ -172,14 +190,17 @@ async function withAccountLock<T>(accountId: string, fn: (ctx: BrowserContext) =
   );
   await prev;
   try {
-    const ctx = await getOrLaunchAccountContext(accountId);
+    const ctx = await getOrLaunchAccountContext(accountId, dbOverride);
     return await fn(ctx);
   } finally {
     release();
   }
 }
 
-async function getOrLaunchAccountContext(accountId: string): Promise<BrowserContext> {
+async function getOrLaunchAccountContext(
+  accountId: string,
+  dbOverride?: SupabaseClient
+): Promise<BrowserContext> {
   const existing = activeContexts.get(accountId);
   if (existing) {
     try {
@@ -187,33 +208,80 @@ async function getOrLaunchAccountContext(accountId: string): Promise<BrowserCont
       return existing;
     } catch {
       activeContexts.delete(accountId);
+      activeContextMeta.delete(accountId);
     }
   }
 
+  const dbClient = dbOverride || supabaseAdmin;
+  let accountRow: {
+    id: string;
+    proxy_url?: string | null;
+    proxy_mode?: string | null;
+    proxy_country?: string | null;
+    proxy_exit_ip?: string | null;
+    proxy_isp?: string | null;
+    proxy_is_residential?: boolean | null;
+    proxy_timezone?: string | null;
+    proxy_locale?: string | null;
+    proxy_last_checked_at?: string | null;
+    browser_engine?: string | null;
+    fingerprint_seed?: number | null;
+    viewport_width?: number | null;
+    viewport_height?: number | null;
+  } | null = null;
+
+  if (dbClient) {
+    const { data } = await dbClient
+      .from('social_accounts')
+      .select(
+        'id, proxy_url, proxy_mode, proxy_country, proxy_exit_ip, proxy_isp, proxy_is_residential, proxy_timezone, proxy_locale, proxy_last_checked_at, browser_engine, fingerprint_seed, viewport_width, viewport_height'
+      )
+      .eq('id', accountId)
+      .maybeSingle();
+    accountRow = data;
+  }
+
+  let seed = accountRow?.fingerprint_seed || 0;
+  if (!seed || seed <= 0) {
+    seed = Math.floor(100000 + Math.random() * 899999);
+    if (dbClient) {
+      await dbClient.from('social_accounts').update({ fingerprint_seed: seed }).eq('id', accountId);
+    }
+  }
+
+  const proxyInfo =
+    dbClient && accountRow
+      ? await ensureWorkingProxyForAccount(dbClient, accountRow)
+      : {
+          proxyUrl: accountRow?.proxy_url || null,
+          timezone: accountRow?.proxy_timezone || 'Asia/Jakarta',
+          locale: accountRow?.proxy_locale || 'id-ID',
+        };
+
   const userDataDir = resolveAccountProfileDir(accountId);
-  const context = await chromium.launchPersistentContext(userDataDir, {
-    headless: true,
-    viewport: { width: 1024, height: 680 },
-    deviceScaleFactor: 1,
-    locale: 'id-ID',
-    timezoneId: 'Asia/Jakarta',
-    userAgent: DEFAULT_DESKTOP_USER_AGENT,
-    args: [
-      '--no-sandbox',
-      '--disable-dev-shm-usage',
-      '--disable-blink-features=AutomationControlled',
-      '--disable-background-timer-throttling',
-      '--disable-renderer-backgrounding',
-      '--mute-audio',
-    ],
+  const launched = await launchStealthPersistentContext({
+    accountId,
+    userDataDir,
+    preferredEngine: (accountRow?.browser_engine as PreferredEngine) || 'auto',
+    proxyUrl: proxyInfo.proxyUrl,
+    locale: proxyInfo.locale,
+    timezone: proxyInfo.timezone,
+    fingerprintSeed: seed,
+    viewportWidth: accountRow?.viewport_width || 1280,
+    viewportHeight: accountRow?.viewport_height || 820,
   });
 
-  await context.addInitScript(STEALTH_INIT_SCRIPT).catch(() => {});
-
+  const context = launched.context;
   activeContexts.set(accountId, context);
+  activeContextMeta.set(accountId, {
+    engineUsed: launched.engineUsed,
+    proxyUrl: proxyInfo.proxyUrl,
+  });
+
   context.on('close', () => {
     if (activeContexts.get(accountId) === context) {
       activeContexts.delete(accountId);
+      activeContextMeta.delete(accountId);
     }
   });
 
@@ -235,6 +303,7 @@ async function closeAccountContext(accountId: string): Promise<void> {
   const ctx = activeContexts.get(accountId);
   if (ctx) {
     activeContexts.delete(accountId);
+    activeContextMeta.delete(accountId);
     await ctx.close().catch(() => {});
   }
 }
@@ -501,9 +570,60 @@ async function runPublishJob(db: SupabaseClient, jobId: string): Promise<void> {
 
   const tempDir = path.join(os.tmpdir(), `omni-upload-${jobId}`);
   try {
+    const { data: accGuard } = await db
+      .from('social_accounts')
+      .select('id, cooldown_until, daily_publish_limit, last_warmup_at, safe_mode')
+      .eq('id', job.account_id)
+      .maybeSingle();
+
+    if (accGuard?.cooldown_until && Date.parse(accGuard.cooldown_until) > Date.now()) {
+      const resumeAt = new Date(accGuard.cooldown_until).toLocaleTimeString('id-ID');
+      await updateJob(
+        {
+          status: 'needs_captcha',
+          progress_step: 'Akun Dalam Jeda Keamanan',
+          error_message: `Akun sedang dalam masa jeda anti-blok otomatis sampai ${resumeAt}.`,
+        },
+        {
+          status: 'needs_user_action',
+          worker_status_detail: `Menunggu jeda keamanan selesai (${resumeAt}).`,
+        }
+      );
+      return;
+    }
+
+    const dailyLimit = Number(accGuard?.daily_publish_limit ?? 5);
+    if (dailyLimit > 0) {
+      const dayStart = new Date();
+      dayStart.setUTCHours(0, 0, 0, 0);
+      const { count } = await db
+        .from('publishing_jobs')
+        .select('id', { count: 'exact', head: true })
+        .eq('account_id', job.account_id)
+        .eq('status', 'completed')
+        .gte('updated_at', dayStart.toISOString());
+
+      if ((count || 0) >= dailyLimit) {
+        const tomorrow = new Date(Date.now() + 6 * 60 * 60 * 1000).toISOString();
+        await updateJob(
+          {
+            status: 'pending',
+            scheduled_for: tomorrow,
+            progress_step: 'Menunggu Kuota Harian',
+            error_message: `Batas aman harian (${dailyLimit} iklan/hari) tercapai. Dijadwalkan ulang otomatis.`,
+          },
+          {
+            status: 'queued',
+            worker_status_detail: `Kuota aman harian (${dailyLimit}/hari) tercapai, dijadwalkan ulang.`,
+          }
+        );
+        return;
+      }
+    }
+
     // Human cooldown between consecutive uploads on the same FB account
     const prevPublishAt = lastPublishByAccount.get(job.account_id) || 0;
-    const minCooldownMs = humanBetween(45000, 85000);
+    const minCooldownMs = humanBetween(55000, 95000);
     const elapsedSincePrev = Date.now() - prevPublishAt;
     if (prevPublishAt > 0 && elapsedSincePrev < minCooldownMs) {
       const waitMs = minCooldownMs - elapsedSincePrev;
@@ -532,22 +652,40 @@ async function runPublishJob(db: SupabaseClient, jobId: string): Promise<void> {
       const page = context.pages()[0] || (await context.newPage());
       await page.bringToFront();
 
+      // Natural warm-up visit to FB Home Feed before hitting Marketplace creation URL
+      const needsWarmup =
+        !accGuard?.last_warmup_at || Date.now() - Date.parse(accGuard.last_warmup_at) > 25 * 60 * 1000;
+      if (needsWarmup) {
+        await page.goto('https://www.facebook.com/', { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+        await humanSleep(2200, 3800);
+        await humanScroll(page, humanBetween(180, 420));
+        await humanSleep(1400, 2600);
+        await db
+          .from('social_accounts')
+          .update({ last_warmup_at: new Date().toISOString() })
+          .eq('id', job.account_id);
+      }
+
       await page.goto(`https://www.facebook.com${categorySchema.fbCreatePath}`, {
         waitUntil: 'domcontentloaded',
         timeout: 60000,
       });
-      await humanPause(page, 2400, 4200);
+      await humanSleep(2400, 4200);
       await humanScroll(page, humanBetween(80, 180));
 
       const sessionCheck = await inspectFacebookSession(context, page);
       if (!sessionCheck.loggedIn) {
         const shotUrl = await uploadScreenshotProof(db, job.owner_id, `auth-required-${jobId}`, page);
+        const cooldownIso = sessionCheck.checkpoint
+          ? new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString()
+          : null;
         await db
           .from('social_accounts')
           .update({
             session_status: sessionCheck.checkpoint ? 'checkpoint' : 'logged_out',
             novnc_active: true,
             last_checked_at: new Date().toISOString(),
+            ...(cooldownIso ? { cooldown_until: cooldownIso } : {}),
           })
           .eq('id', job.account_id);
 
@@ -743,7 +881,7 @@ async function runPublishJob(db: SupabaseClient, jobId: string): Promise<void> {
             timeout: 30000,
           })
           .catch(() => {});
-        await page.waitForTimeout(2000);
+        await humanSleep(1800, 2600);
         const firstLink = await page
           .locator('a[href*="/marketplace/item/"]')
           .first()
@@ -775,7 +913,7 @@ async function runPublishJob(db: SupabaseClient, jobId: string): Promise<void> {
           worker_status_detail: 'Berhasil tayang di Facebook Marketplace.',
         }
       );
-    });
+    }, db);
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Gagal menjalankan upload otomatis.';
     await updateJob(
@@ -805,7 +943,7 @@ async function syncInboxForAccount(
         waitUntil: 'domcontentloaded',
         timeout: 45000,
       });
-      await page.waitForTimeout(2500);
+      await humanSleep(2200, 3200);
 
       const session = await inspectFacebookSession(context, page);
       if (!session.loggedIn) {
@@ -902,7 +1040,7 @@ async function syncInboxForAccount(
 
         if (!existingConv || existingConv.last_message_preview !== th.previewText) {
           await page.goto(th.href, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
-          await page.waitForTimeout(1500);
+          await humanSleep(1400, 2200);
 
           const scrapedMsgs = await page
             .evaluate(() => {
@@ -1067,6 +1205,7 @@ export function mountIntegratedWorker(app: express.Express, httpServer: http.Ser
   fs.mkdirSync(PROFILE_BASE_DIR, { recursive: true });
 
   app.get('/api/worker/health', (_req, res) => {
+    const engine = getAntiDetectEngineStatus();
     res.json({
       status: 'ok',
       mode: 'integrated',
@@ -1074,8 +1213,152 @@ export function mountIntegratedWorker(app: express.Express, httpServer: http.Ser
       adminLoopsReady: Boolean(supabaseAdmin),
       novncDirReady: true,
       activeBrowsers: activeContexts.size,
+      antiDetect: engine,
       timestamp: new Date().toISOString(),
     });
+  });
+
+  app.get('/api/worker/anti-detect/status', async (req, res) => {
+    try {
+      await authenticateRequest(req);
+      res.json(getAntiDetectEngineStatus());
+    } catch (err) {
+      res.status(401).json({ error: err instanceof Error ? err.message : 'Autentikasi gagal.' });
+    }
+  });
+
+  app.post('/api/worker/anti-detect/cloakbrowser-key', async (req, res) => {
+    try {
+      await authenticateRequest(req);
+      const licenseKey = typeof req.body?.licenseKey === 'string' ? req.body.licenseKey.trim() : '';
+      setRuntimeCloakBrowserKey(licenseKey);
+      res.json({ saved: true, ...getAntiDetectEngineStatus() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal menyimpan kunci CloakBrowser.' });
+    }
+  });
+
+  app.post('/api/worker/proxies/discover', async (req, res) => {
+    try {
+      await authenticateRequest(req);
+      const rawCountries = Array.isArray(req.body?.countries) ? req.body.countries : ['ID', 'SG', 'MY'];
+      const countries = rawCountries.map((c: unknown) => String(c || '').trim().toUpperCase()).filter(Boolean);
+      const proxies = await discoverFreeProxies(countries.length > 0 ? countries : ['ID', 'SG', 'MY']);
+      res.json({ proxies });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal mencari proxy gratis.' });
+    }
+  });
+
+  app.post('/api/worker/proxies/test', async (req, res) => {
+    try {
+      await authenticateRequest(req);
+      const proxyUrl = typeof req.body?.proxyUrl === 'string' ? req.body.proxyUrl : '';
+      const result = await testProxyConnection(proxyUrl);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal menguji proxy.' });
+    }
+  });
+
+  app.post('/api/worker/accounts/:accountId/anti-detect', async (req, res) => {
+    try {
+      const { userId, db } = await authenticateRequest(req);
+      const accountId = assertValidUuid(String(req.params.accountId));
+      const { data: acc, error } = await db
+        .from('social_accounts')
+        .select('id, owner_id, proxy_url, proxy_country, proxy_timezone, proxy_locale, fingerprint_seed')
+        .eq('id', accountId)
+        .single();
+
+      if (error || !acc || acc.owner_id !== userId) {
+        res.status(404).json({ error: 'Akun Facebook tidak ditemukan.' });
+        return;
+      }
+
+      const body = (req.body || {}) as Record<string, unknown>;
+      const patch: Record<string, unknown> = {};
+
+      if (typeof body.proxyMode === 'string' && ['auto', 'manual', 'direct'].includes(body.proxyMode)) {
+        patch.proxy_mode = body.proxyMode;
+      }
+
+      if (typeof body.proxyUrl === 'string') {
+        const trimmed = body.proxyUrl.trim();
+        if (!trimmed) {
+          patch.proxy_url = null;
+          patch.proxy_exit_ip = null;
+          patch.proxy_isp = null;
+          patch.proxy_is_residential = false;
+          patch.proxy_latency_ms = null;
+          patch.proxy_last_checked_at = null;
+        } else {
+          const validated = validateProxyUrl(trimmed);
+          const probe = await testProxyConnection(validated);
+          patch.proxy_url = validated;
+          patch.proxy_exit_ip = probe.exitIp;
+          patch.proxy_country = probe.country || (typeof body.proxyCountry === 'string' ? body.proxyCountry : 'ID');
+          patch.proxy_isp = probe.isp;
+          patch.proxy_is_residential = probe.isResidential;
+          patch.proxy_timezone = probe.timezone;
+          patch.proxy_locale = probe.locale;
+          patch.proxy_latency_ms = probe.latencyMs;
+          patch.proxy_last_checked_at = new Date().toISOString();
+        }
+      } else if (typeof body.proxyCountry === 'string' && body.proxyCountry.trim()) {
+        const geo = countryToLocaleTimezone(body.proxyCountry);
+        patch.proxy_country = geo.country;
+        patch.proxy_timezone = geo.timezone;
+        patch.proxy_locale = geo.locale;
+      }
+
+      if (typeof body.browserEngine === 'string' && ['auto', 'cloakbrowser', 'patchright'].includes(body.browserEngine)) {
+        patch.browser_engine = body.browserEngine;
+      }
+
+      if (typeof body.safeMode === 'boolean') {
+        patch.safe_mode = body.safeMode;
+      }
+
+      if (typeof body.dailyPublishLimit === 'number' && Number.isFinite(body.dailyPublishLimit)) {
+        patch.daily_publish_limit = Math.max(1, Math.min(50, Math.round(body.dailyPublishLimit)));
+      }
+
+      if (body.resetCooldown === true) {
+        patch.cooldown_until = null;
+      }
+
+      if (body.regenerateSeed === true) {
+        patch.fingerprint_seed = Math.floor(100000 + Math.random() * 899999);
+      }
+
+      if (Object.keys(patch).length > 0) {
+        const { error: updErr } = await db.from('social_accounts').update(patch).eq('id', accountId);
+        if (updErr) throw updErr;
+      }
+
+      await closeAccountContext(accountId);
+
+      const { data: updated } = await db
+        .from('social_accounts')
+        .select(
+          'id, proxy_mode, proxy_url, proxy_country, proxy_exit_ip, proxy_isp, proxy_is_residential, proxy_timezone, proxy_locale, proxy_latency_ms, browser_engine, fingerprint_seed, safe_mode, daily_publish_limit, cooldown_until'
+        )
+        .eq('id', accountId)
+        .single();
+
+      res.json({
+        saved: true,
+        account: updated
+          ? {
+              ...updated,
+              proxy_url_masked: maskProxyUrl(updated.proxy_url),
+            }
+          : null,
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal menyimpan pengaturan anti-blok.' });
+    }
   });
 
   app.post('/api/worker/accounts/:accountId/open-login', async (req, res) => {
@@ -1098,7 +1381,7 @@ export function mountIntegratedWorker(app: express.Express, httpServer: http.Ser
         if (!page.url().includes('facebook.com')) {
           await page.goto('https://www.facebook.com/', { waitUntil: 'domcontentloaded', timeout: 45000 });
         }
-        await page.waitForTimeout(1000);
+        await humanSleep(1200, 1800);
         const resCheck = await inspectFacebookSession(context, page);
         if (resCheck.loggedIn && supabaseAdmin) {
           const liveCookies = await context.cookies('https://www.facebook.com').catch(() => []);
@@ -1107,7 +1390,7 @@ export function mountIntegratedWorker(app: express.Express, httpServer: http.Ser
           }
         }
         return resCheck;
-      });
+      }, db);
 
       await db
         .from('social_accounts')
@@ -1115,14 +1398,16 @@ export function mountIntegratedWorker(app: express.Express, httpServer: http.Ser
           session_status: status.sessionStatus,
           novnc_active: true,
           last_checked_at: new Date().toISOString(),
-          ...(status.loggedIn ? { last_manually_verified_at: new Date().toISOString() } : {}),
+          ...(status.loggedIn ? { last_manually_verified_at: new Date().toISOString(), cooldown_until: null } : {}),
         })
         .eq('id', accountId);
 
       const ticket = createViewerTicket(userId, accountId);
+      const meta = activeContextMeta.get(accountId);
       res.json({
         viewerUrl: `/api/worker/viewer?ticket=${encodeURIComponent(ticket)}`,
         ticket,
+        engineUsed: meta?.engineUsed || null,
         ...status,
       });
     } catch (err) {
@@ -1147,12 +1432,12 @@ export function mountIntegratedWorker(app: express.Express, httpServer: http.Ser
       const status = await withAccountLock(accountId, async (context) => {
         const page = context.pages()[0] || (await context.newPage());
         if (!page.url().includes('facebook.com')) {
-          await page.goto('https://www.facebook.com/marketplace/', {
+          await page.goto('https://www.facebook.com/', {
             waitUntil: 'domcontentloaded',
             timeout: 45000,
           });
         }
-        await page.waitForTimeout(1000);
+        await humanSleep(1200, 2000);
         const resCheck = await inspectFacebookSession(context, page);
         if (resCheck.loggedIn && supabaseAdmin) {
           const liveCookies = await context.cookies('https://www.facebook.com').catch(() => []);
@@ -1161,7 +1446,7 @@ export function mountIntegratedWorker(app: express.Express, httpServer: http.Ser
           }
         }
         return resCheck;
-      });
+      }, db);
 
       await db
         .from('social_accounts')
@@ -1184,7 +1469,7 @@ export function mountIntegratedWorker(app: express.Express, httpServer: http.Ser
       const accountId = assertValidUuid(String(req.params.accountId));
       const { data: acc, error } = await db
         .from('social_accounts')
-        .select('id, owner_id')
+        .select('id, owner_id, proxy_mode, proxy_url, proxy_country')
         .eq('id', accountId)
         .single();
       if (error || !acc || acc.owner_id !== userId) {
@@ -1195,21 +1480,40 @@ export function mountIntegratedWorker(app: express.Express, httpServer: http.Ser
       const rawCookies = typeof req.body?.cookies === 'string' ? req.body.cookies : '';
       const parsedCookies = parseFacebookCookies(rawCookies);
 
+      // Sync window dimensions to imported Facebook 'wd' cookie to avoid mismatch detection
+      const wdViewport = extractViewportFromCookies(parsedCookies);
+      if (wdViewport) {
+        await db
+          .from('social_accounts')
+          .update({
+            viewport_width: wdViewport.width,
+            viewport_height: wdViewport.height,
+            cooldown_until: null,
+          })
+          .eq('id', accountId);
+      }
+
+      // Close existing context so it relaunches cleanly with updated wd viewport + verified proxy
+      await closeAccountContext(accountId);
+
       const result = await withAccountLock(accountId, async (context) => {
         await context.clearCookies();
         await context.addCookies(parsedCookies);
 
         const page = context.pages()[0] || (await context.newPage());
-        await page.goto('https://www.facebook.com/marketplace/', {
+        // Enter through Facebook home feed naturally (like real browser restore) instead of jumping cold to Marketplace
+        await page.goto('https://www.facebook.com/', {
           waitUntil: 'domcontentloaded',
           timeout: 45000,
         });
-        await page.waitForTimeout(2500);
+        await humanSleep(2600, 4200);
+        await humanScroll(page, humanBetween(140, 320));
+        await humanSleep(1200, 2000);
 
         const session = await inspectFacebookSession(context, page);
         const liveCookies = await context.cookies('https://www.facebook.com').catch(() => []);
         return { session, liveCookies };
-      });
+      }, db);
 
       const nowIso = new Date().toISOString();
       await db
@@ -1217,13 +1521,21 @@ export function mountIntegratedWorker(app: express.Express, httpServer: http.Ser
         .update({
           session_status: result.session.sessionStatus,
           last_checked_at: nowIso,
-          ...(result.session.loggedIn ? { last_manually_verified_at: nowIso } : {}),
+          ...(result.session.loggedIn
+            ? {
+                last_manually_verified_at: nowIso,
+                last_warmup_at: nowIso,
+                cooldown_until: null,
+              }
+            : result.session.checkpoint
+            ? { cooldown_until: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString() }
+            : {}),
         })
         .eq('id', accountId);
 
       if (!result.session.loggedIn) {
         const errMsg = result.session.checkpoint
-          ? 'Cookies diterima, tetapi Facebook meminta verifikasi keamanan / checkpoint. Buka Live Browser untuk menyelesaikannya.'
+          ? 'Cookies diterima, tetapi Facebook meminta verifikasi keamanan / checkpoint. Pastikan akun memakai Proxy Indonesia / CloakBrowser atau buka Live Browser untuk menyelesaikannya.'
           : 'Cookies ditolak atau sudah kedaluwarsa oleh Facebook. Pastikan Anda menyalin cookies terbaru dari browser yang sedang login Facebook.';
         res.status(400).json({ error: errMsg, ...result.session });
         return;
@@ -1235,10 +1547,13 @@ export function mountIntegratedWorker(app: express.Express, httpServer: http.Ser
         await saveEncryptedAccountCookies(supabaseAdmin, accountId, userId, cookiesToPersist, 'cookies');
       }
 
+      const meta = activeContextMeta.get(accountId);
       res.json({
         ...result.session,
         cookieCount: cookiesToPersist.length,
         persistentSaved: Boolean(supabaseAdmin),
+        engineUsed: meta?.engineUsed || null,
+        proxyActive: Boolean(meta?.proxyUrl),
       });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal mengimpor cookies Facebook.' });
@@ -1667,27 +1982,33 @@ export function mountIntegratedWorker(app: express.Express, httpServer: http.Ser
       }
     }, 6000);
 
+    // Anti-Ban Safe Inbox Sync Loop:
+    // Poll gently every 10 minutes instead of 20 seconds so cloud sessions never get rate-flagged.
     setInterval(async () => {
       if (pollingInbox) return;
       pollingInbox = true;
       try {
         const { data: activeAccounts } = await supabaseAdmin
           .from('social_accounts')
-          .select('id, owner_id')
+          .select('id, owner_id, safe_mode, proxy_mode, proxy_url, cooldown_until')
           .eq('session_status', 'active')
           .limit(10);
 
         for (const acc of activeAccounts || []) {
-          if ((activeViewerCounts.get(acc.id) || 0) > 0) {
+          if ((activeViewerCounts.get(acc.id) || 0) > 0) continue;
+          if (acc.cooldown_until && Date.parse(acc.cooldown_until) > Date.now()) continue;
+          // In safe_mode, never hammer FB inbox from bare datacenter IP when proxy isn't active
+          if (acc.safe_mode !== false && acc.proxy_mode !== 'direct' && !acc.proxy_url) {
             continue;
           }
           await syncInboxForAccount(supabaseAdmin, acc.id, acc.owner_id);
+          await humanSleep(4000, 9000);
         }
       } catch {
         // Ignore transient errors
       } finally {
         pollingInbox = false;
       }
-    }, 20000);
+    }, 600000);
   }
 }

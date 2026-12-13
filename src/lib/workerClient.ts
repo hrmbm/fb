@@ -201,3 +201,103 @@ export async function triggerWorkerSendOutbound(
     method: 'POST',
   });
 }
+
+export interface AntiDetectEngineStatus {
+  cloakBrowserConfigured: boolean;
+  patchrightReady: boolean;
+  cloakHumanActive: boolean;
+  chromeMajor: number;
+  defaultEngine: 'cloakbrowser' | 'patchright-cloakhuman';
+}
+
+export interface DiscoveredProxyItem {
+  proxyUrl: string;
+  protocol: 'http' | 'https' | 'socks4' | 'socks5';
+  exitIp: string;
+  country: string;
+  city: string;
+  isp: string;
+  isResidential: boolean;
+  fbReachable: boolean;
+  timezone: string;
+  locale: string;
+  latencyMs: number;
+  score: number;
+}
+
+export interface ProxyTestResponse {
+  ok: boolean;
+  fbReachable: boolean;
+  exitIp: string | null;
+  country: string | null;
+  city: string | null;
+  isp: string | null;
+  isResidential: boolean;
+  timezone: string;
+  locale: string;
+  latencyMs: number;
+  error?: string;
+}
+
+export async function getAntiDetectStatus(
+  workerUrl: string,
+  accessToken: string
+): Promise<AntiDetectEngineStatus> {
+  return workerFetch<AntiDetectEngineStatus>(workerUrl, '/api/anti-detect/status', accessToken, {
+    method: 'GET',
+  });
+}
+
+export async function saveCloakBrowserKey(
+  workerUrl: string,
+  accessToken: string,
+  licenseKey: string
+): Promise<AntiDetectEngineStatus & { saved: boolean }> {
+  return workerFetch(workerUrl, '/api/anti-detect/cloakbrowser-key', accessToken, {
+    method: 'POST',
+    body: JSON.stringify({ licenseKey }),
+  });
+}
+
+export async function discoverFreeProxies(
+  workerUrl: string,
+  accessToken: string,
+  countries: string[] = ['ID', 'SG', 'MY']
+): Promise<{ proxies: DiscoveredProxyItem[] }> {
+  return workerFetch(workerUrl, '/api/proxies/discover', accessToken, {
+    method: 'POST',
+    body: JSON.stringify({ countries }),
+  });
+}
+
+export async function testCustomProxy(
+  workerUrl: string,
+  accessToken: string,
+  proxyUrl: string
+): Promise<ProxyTestResponse> {
+  return workerFetch(workerUrl, '/api/proxies/test', accessToken, {
+    method: 'POST',
+    body: JSON.stringify({ proxyUrl }),
+  });
+}
+
+export async function saveAccountAntiDetect(
+  workerUrl: string,
+  accessToken: string,
+  accountId: string,
+  payload: {
+    proxyMode?: 'auto' | 'manual' | 'direct';
+    proxyUrl?: string;
+    proxyCountry?: string;
+    browserEngine?: 'auto' | 'cloakbrowser' | 'patchright';
+    safeMode?: boolean;
+    dailyPublishLimit?: number;
+    resetCooldown?: boolean;
+    regenerateSeed?: boolean;
+  }
+): Promise<{ saved: boolean; account: Record<string, unknown> | null }> {
+  return workerFetch(workerUrl, `/api/accounts/${accountId}/anti-detect`, accessToken, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}

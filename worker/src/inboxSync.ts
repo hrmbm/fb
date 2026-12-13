@@ -362,11 +362,12 @@ export function startWorkerBackgroundLoops(onRunPublishJob: (jobId: string) => P
     try {
       const { data: activeAccounts } = await supabaseAdmin
         .from('social_accounts')
-        .select('id, owner_id')
+        .select('id, owner_id, cooldown_until, safe_mode, proxy_mode, proxy_url')
         .eq('session_status', 'active')
         .limit(10);
 
       for (const acc of activeAccounts || []) {
+        if (acc.cooldown_until && Date.parse(acc.cooldown_until) > Date.now()) continue;
         await getOrLaunchAccountContext(acc.id).catch(() => null);
         await syncFacebookInboxForAccount(acc.id, acc.owner_id);
       }

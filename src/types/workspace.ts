@@ -24,6 +24,21 @@ export interface SocialAccountRow {
   login_method?: 'browser' | 'cookies';
   location: string | null;
   notes: string | null;
+  proxy_url?: string | null;
+  proxy_mode?: 'auto' | 'manual' | 'direct';
+  proxy_country?: string | null;
+  proxy_exit_ip?: string | null;
+  proxy_isp?: string | null;
+  proxy_is_residential?: boolean;
+  proxy_timezone?: string | null;
+  proxy_locale?: string | null;
+  proxy_latency_ms?: number | null;
+  proxy_last_checked_at?: string | null;
+  browser_engine?: 'auto' | 'cloakbrowser' | 'patchright';
+  fingerprint_seed?: number | null;
+  safe_mode?: boolean;
+  daily_publish_limit?: number;
+  cooldown_until?: string | null;
   created_at: string;
 }
 
