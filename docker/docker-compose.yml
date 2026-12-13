@@ -1,0 +1,23 @@
+services:
+  omni-browser-container:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: omni-fb-browser-container
+    restart: unless-stopped
+    shm_size: "2gb"
+    ports:
+      - "127.0.0.1:6080:6080"
+      - "127.0.0.1:47890:47890"
+    environment:
+      - DISPLAY=:99
+      - COMPANION_BIND_HOST=0.0.0.0
+      - COMPANION_PORT=47890
+      - OMNI_PROFILE_DIR=/data/profiles
+      - NOVNC_URL=http://localhost:6080/vnc.html?autoconnect=1
+      # Optional security token (also enter in Settings -> Companion Token if set):
+      # - LOCAL_COMPANION_TOKEN=change-me-to-random-token
+      # Optional extra origin if hosted on custom domain:
+      # - ALLOWED_ORIGINS=https://your-custom-domain.com
+    volumes:
+      - ./browser-profiles:/data/profiles
