@@ -224,12 +224,7 @@ export const FacebookAccountsView: React.FC<FacebookAccountsViewProps> = ({
   return (
     <div className="space-y-6">
       <div className="flex flex-col gap-3 border-b border-slate-200 pb-5 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h1 className="text-xl font-bold tracking-tight text-slate-900">Akun Facebook</h1>
-          <p className="mt-1 text-sm text-slate-600">
-            Hubungkan akun Facebook melalui browser remote atau impor cookies agar sesi tetap tersimpan tanpa login ulang atau 2FA.
-          </p>
-        </div>
+        <h1 className="text-xl font-bold tracking-tight text-slate-900">Akun Facebook</h1>
         <button
           type="button"
           onClick={() => {
@@ -258,9 +253,6 @@ export const FacebookAccountsView: React.FC<FacebookAccountsViewProps> = ({
       {accounts.length === 0 ? (
         <div className="rounded-xl border border-slate-200 bg-white p-12 text-center">
           <p className="text-sm font-semibold text-slate-900">Belum ada akun Facebook</p>
-          <p className="mt-1 text-xs text-slate-500">
-            Tambahkan akun Facebook pertama Anda, lalu masuk melalui browser remote atau impor cookies FB dari PC Anda.
-          </p>
           <button
             type="button"
             onClick={() => setShowAdd(true)}
@@ -447,15 +439,10 @@ export const FacebookAccountsView: React.FC<FacebookAccountsViewProps> = ({
             onSubmit={handleImportCookies}
             className="w-full max-w-xl rounded-xl border border-slate-200 bg-white p-6 space-y-4"
           >
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <h2 className="text-base font-semibold text-slate-900">
-                  Login via Cookies · {cookieModalAcc.account_name}
-                </h2>
-                <p className="mt-1 text-xs text-slate-600">
-                  Cocok jika akun terkena 2FA di server. Cookies terenkripsi disimpan persisten di akun ini sehingga Anda tidak perlu login ulang lagi.
-                </p>
-              </div>
+            <div className="flex items-center justify-between gap-3">
+              <h2 className="text-base font-semibold text-slate-900">
+                Login via Cookies · {cookieModalAcc.account_name}
+              </h2>
               <button
                 type="button"
                 aria-label="Tutup modal cookies"
@@ -466,17 +453,10 @@ export const FacebookAccountsView: React.FC<FacebookAccountsViewProps> = ({
               </button>
             </div>
 
-            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700 space-y-1">
-              <div className="font-semibold text-slate-900">Cara ambil cookies dari browser PC Anda:</div>
-              <p>1. Buka Facebook yang sudah login normal di Chrome/Edge Anda.</p>
-              <p>2. Ekspor cookies memakai ekstensi <strong>Cookie-Editor</strong> (Export → JSON) atau file <strong>cookies.txt</strong> (Netscape), atau salin header <code className="font-mono">c_user=...; xs=...</code>.</p>
-              <p>3. Tempel hasilnya di bawah (wajib memuat <code className="font-mono">c_user</code> dan <code className="font-mono">xs</code>).</p>
-            </div>
-
             <div className="space-y-2">
               <div className="flex items-center justify-between">
                 <label htmlFor="fb-cookies-input" className="text-xs font-medium text-slate-700">
-                  Data Cookies Facebook (JSON / Netscape / Header)
+                  Data Cookies (JSON / Netscape / DevTools TSV / Header)
                 </label>
                 <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50">
                   <Upload className="h-3.5 w-3.5" />

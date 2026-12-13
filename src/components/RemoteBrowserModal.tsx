@@ -71,9 +71,6 @@ export const RemoteBrowserModal: React.FC<RemoteBrowserModalProps> = ({
             <h2 className="text-sm font-semibold text-slate-900 truncate">
               Layar Browser Remote · {accountName}
             </h2>
-            <p className="text-xs text-slate-500">
-              Ketik login Facebook / 2FA langsung di layar ini, atau pakai Cookies jika terhalang 2FA.
-            </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">

@@ -26,9 +26,17 @@ function normalizeExpires(raw: unknown): number {
     return raw > 1e12 ? Math.floor(raw / 1000) : Math.floor(raw);
   }
   if (typeof raw === 'string' && raw.trim()) {
-    const parsed = Number(raw.trim());
+    const trimmed = raw.trim();
+    if (/^session$/i.test(trimmed)) {
+      return fallback;
+    }
+    const parsed = Number(trimmed);
     if (Number.isFinite(parsed) && parsed > 0) {
       return parsed > 1e12 ? Math.floor(parsed / 1000) : Math.floor(parsed);
+    }
+    const isoMs = Date.parse(trimmed);
+    if (Number.isFinite(isoMs) && isoMs > 0) {
+      return Math.floor(isoMs / 1000);
     }
   }
   return fallback;
@@ -107,13 +115,48 @@ export function parseFacebookCookies(rawInput: string): Cookie[] {
       throw new Error('Format JSON cookies tidak valid. Pastikan salinan JSON lengkap dari awal "[" sampai akhir "]".');
     }
   } else {
-    // 2. Try Netscape cookies.txt format (tab-separated, 7 columns)
-    const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-    const hasNetscapeLines = lines.some((l) => !l.startsWith('#') && l.split('\t').length >= 7);
+    // 2. Try Chrome DevTools Cookies table TSV (Name, Value, Domain, Path, Expires, Size, HttpOnly, Secure, SameSite, ...)
+    const lines = text.split(/\r?\n/).map((l) => l.trimEnd()).filter((l) => l.trim().length > 0);
+    const hasDevToolsLines = lines.some((l) => {
+      const cols = l.split('\t');
+      return cols.length >= 4 && isAllowedFacebookDomain(cols[2] || '') && (cols[3] || '').startsWith('/');
+    });
 
-    if (hasNetscapeLines) {
+    // 3. Try Netscape cookies.txt format (tab-separated, 7 columns, domain in col 0)
+    const hasNetscapeLines =
+      !hasDevToolsLines &&
+      lines.some((l) => !l.startsWith('#') && l.split('\t').length >= 7 && isAllowedFacebookDomain(l.split('\t')[0] || ''));
+
+    if (hasDevToolsLines) {
       for (const rawLine of lines) {
-        let line = rawLine;
+        const cols = rawLine.split('\t');
+        if (cols.length < 4) continue;
+        const name = (cols[0] || '').trim();
+        const value = cols[1] ?? '';
+        const domain = (cols[2] || '').trim();
+        const cookiePath = (cols[3] || '/').trim() || '/';
+        if (!name || !isAllowedFacebookDomain(domain)) continue;
+        const expiresRaw = cols[4];
+        const httpOnlyCell = (cols[6] || '').trim();
+        const secureCell = (cols[7] || '').trim();
+        const sameSiteRaw = (cols[8] || '').trim();
+        const isChecked = (val: string) =>
+          val === '✓' || /^true|1|yes$/i.test(val);
+        const c = buildNormalizedCookie({
+          name,
+          value,
+          domain,
+          path: cookiePath,
+          expires: expiresRaw,
+          httpOnly: isChecked(httpOnlyCell),
+          secure: cols.length >= 8 ? isChecked(secureCell) : true,
+          sameSite: sameSiteRaw || 'None',
+        });
+        if (c) parsedCookies.push(c);
+      }
+    } else if (hasNetscapeLines) {
+      for (const rawLine of lines) {
+        let line = rawLine.trim();
         let httpOnly = false;
         if (line.startsWith('#HttpOnly_')) {
           httpOnly = true;

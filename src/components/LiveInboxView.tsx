@@ -177,12 +177,7 @@ export const LiveInboxView: React.FC<LiveInboxViewProps> = ({
   return (
     <div className="space-y-4">
       <div className="flex flex-col gap-3 border-b border-slate-200 pb-4 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h1 className="text-xl font-bold tracking-tight text-slate-900">Pesan Masuk (Live)</h1>
-          <p className="mt-1 text-sm text-slate-600">
-            Chat pembeli Facebook masuk otomatis secara real-time dan balasan dikirim langsung ke Messenger pembeli.
-          </p>
-        </div>
+        <h1 className="text-xl font-bold tracking-tight text-slate-900">Pesan Masuk (Live)</h1>
         <button
           type="button"
           onClick={handleSyncNow}
@@ -204,9 +199,6 @@ export const LiveInboxView: React.FC<LiveInboxViewProps> = ({
         <div className="rounded-xl border border-slate-200 bg-white p-12 text-center">
           <Inbox className="mx-auto h-8 w-8 text-slate-300" />
           <p className="mt-3 text-sm font-semibold text-slate-900">Belum ada pesan masuk</p>
-          <p className="mt-1 text-xs text-slate-500">
-            Setelah akun Facebook Anda terhubung, pesan baru dari pembeli Marketplace akan muncul otomatis di sini.
-          </p>
         </div>
       ) : (
         <div className="grid h-[640px] grid-cols-1 overflow-hidden rounded-xl border border-slate-200 bg-white lg:grid-cols-3">

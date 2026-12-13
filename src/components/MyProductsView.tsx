@@ -1,5 +1,7 @@
 import React, { useState } from 'react';
 import {
+  Download,
+  FileSpreadsheet,
   ImagePlus,
   Package,
   Pencil,
@@ -10,7 +12,13 @@ import {
 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { formatCurrency } from '../lib/domain';
+import {
+  computeHumanStaggerIso,
+  downloadMarketplaceTemplateXlsx,
+  FB_MARKETPLACE_CATEGORIES,
+} from '../lib/marketplaceImport';
 import { triggerWorkerPublish } from '../lib/workerClient';
+import { BulkXlsModal } from './BulkXlsModal';
 import type {
   ProductImageRow,
   ProductRow,
@@ -36,16 +44,7 @@ const CONDITION_OPTIONS = [
   { value: 'used_fair', label: 'Bekas - Cukup' },
 ] as const;
 
-const CATEGORY_OPTIONS = [
-  'Elektronik & Komputer',
-  'Furnitur & Rumah Tangga',
-  'Handphone & Aksesori',
-  'Kamera & Hobi',
-  'Kendaraan & Otomotif',
-  'Pakaian & Aksesoris',
-  'Peralatan Kantor',
-  'Lainnya',
-];
+const CATEGORY_OPTIONS = FB_MARKETPLACE_CATEGORIES;
 
 export const MyProductsView: React.FC<MyProductsViewProps> = ({
   userId,
@@ -64,15 +63,18 @@ export const MyProductsView: React.FC<MyProductsViewProps> = ({
   const [name, setName] = useState('');
   const [price, setPrice] = useState('');
   const [condition, setCondition] = useState<ProductRow['condition']>('new');
-  const [category, setCategory] = useState(CATEGORY_OPTIONS[0]);
+  const [category, setCategory] = useState<string>(CATEGORY_OPTIONS[0]);
   const [location, setLocation] = useState('');
   const [description, setDescription] = useState('');
   const [imageUrls, setImageUrls] = useState<string[]>([]);
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
   const [saving, setSaving] = useState(false);
 
+  const [showBulkModal, setShowBulkModal] = useState(false);
   const [pickAccountProduct, setPickAccountProduct] = useState<ProductRow | null>(null);
-  const [selectedAccountId, setSelectedAccountId] = useState('');
+  const [selectedAccountIds, setSelectedAccountIds] = useState<string[]>([]);
+  const [scheduleAt, setScheduleAt] = useState('');
+  const [staggerMinutes, setStaggerMinutes] = useState('10');
   const [publishingId, setPublishingId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'error' | 'info'; text: string } | null>(null);
@@ -213,52 +215,68 @@ export const MyProductsView: React.FC<MyProductsViewProps> = ({
     }
   };
 
-  const executeAutoPublish = async (prod: ProductRow, account: SocialAccountRow) => {
+  const executeAutoPublish = async (
+    prod: ProductRow,
+    targetAccounts: SocialAccountRow[],
+    baseScheduleAt?: string,
+    delayMenit = 10
+  ) => {
+    if (targetAccounts.length === 0) return;
     setPublishingId(prod.id);
     setFeedback(null);
     try {
-      const { data: listing, error: listErr } = await supabase
-        .from('listings')
-        .insert({
-          owner_id: userId,
-          product_id: prod.id,
-          account_id: account.id,
-          title: prod.name,
-          description: prod.description,
-          price: prod.price,
-          currency: prod.currency || 'IDR',
-          location: prod.location || account.location || '',
-          publishing_mode: 'human_assisted',
-          status: 'queued',
-          metric_source: 'manually_recorded',
-          worker_status_detail: 'Menunggu antrean worker...',
-        })
-        .select('id')
-        .single();
+      const baseIso = baseScheduleAt ? new Date(baseScheduleAt).toISOString() : new Date().toISOString();
 
-      if (listErr) throw listErr;
+      for (let i = 0; i < targetAccounts.length; i++) {
+        const account = targetAccounts[i];
+        const scheduledIso = computeHumanStaggerIso(baseIso, i, delayMenit);
+        const isFuture = Date.parse(scheduledIso) > Date.now() + 15000;
 
-      const { data: job, error: jobErr } = await supabase
-        .from('publishing_jobs')
-        .insert({
-          owner_id: userId,
-          job_name: prod.name,
-          listing_id: listing.id,
-          account_id: account.id,
-          product_id: prod.id,
-          publishing_mode: 'human_assisted',
-          scheduled_for: new Date().toISOString(),
-          status: 'pending',
-          progress_step: 'Menunggu',
-          requires_manual_action: false,
-        })
-        .select('id')
-        .single();
+        const { data: listing, error: listErr } = await supabase
+          .from('listings')
+          .insert({
+            owner_id: userId,
+            product_id: prod.id,
+            account_id: account.id,
+            title: prod.name,
+            description: prod.description,
+            price: prod.price,
+            currency: prod.currency || 'IDR',
+            location: prod.location || account.location || '',
+            publishing_mode: 'human_assisted',
+            status: 'queued',
+            metric_source: 'manually_recorded',
+            worker_status_detail: isFuture
+              ? `Terjadwal ${new Date(scheduledIso).toLocaleString('id-ID')}`
+              : 'Menunggu antrean worker...',
+          })
+          .select('id')
+          .single();
 
-      if (jobErr) throw jobErr;
+        if (listErr) throw listErr;
 
-      if (workerUrl) {
-        await triggerWorkerPublish(workerUrl, accessToken, job.id);
+        const { data: job, error: jobErr } = await supabase
+          .from('publishing_jobs')
+          .insert({
+            owner_id: userId,
+            job_name: prod.name,
+            listing_id: listing.id,
+            account_id: account.id,
+            product_id: prod.id,
+            publishing_mode: 'human_assisted',
+            scheduled_for: scheduledIso,
+            status: 'pending',
+            progress_step: isFuture ? 'Terjadwal' : 'Menunggu',
+            requires_manual_action: false,
+          })
+          .select('id')
+          .single();
+
+        if (jobErr) throw jobErr;
+
+        if (workerUrl && !isFuture) {
+          await triggerWorkerPublish(workerUrl, accessToken, job.id);
+        }
       }
 
       setPickAccountProduct(null);
@@ -278,36 +296,54 @@ export const MyProductsView: React.FC<MyProductsViewProps> = ({
     if (accounts.length === 0) {
       setFeedback({
         type: 'error',
-        text: 'Tambahkan dan login ke minimal 1 Akun Facebook terlebih dahulu.',
+        text: 'Tambahkan minimal 1 Akun Facebook terlebih dahulu.',
       });
       onGoToAccounts();
       return;
     }
-    if (accounts.length === 1) {
-      executeAutoPublish(prod, accounts[0]);
-      return;
-    }
-    setSelectedAccountId(accounts.find((a) => a.session_status === 'active')?.id || accounts[0].id);
+    const defaultActive = accounts.filter((a) => a.session_status === 'active').map((a) => a.id);
+    setSelectedAccountIds(defaultActive.length > 0 ? defaultActive : [accounts[0].id]);
+    setScheduleAt('');
+    setStaggerMinutes('10');
     setPickAccountProduct(prod);
+  };
+
+  const toggleAccountSelection = (accId: string) => {
+    setSelectedAccountIds((prev) =>
+      prev.includes(accId) ? prev.filter((id) => id !== accId) : [...prev, accId]
+    );
   };
 
   return (
     <div className="space-y-6">
       <div className="flex flex-col gap-3 border-b border-slate-200 pb-5 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h1 className="text-xl font-bold tracking-tight text-slate-900">Produk Saya</h1>
-          <p className="mt-1 text-sm text-slate-600">
-            Kelola katalog produk asli Anda dan upload langsung ke Facebook Marketplace dalam satu klik.
-          </p>
+        <h1 className="text-xl font-bold tracking-tight text-slate-900">Produk Saya</h1>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => downloadMarketplaceTemplateXlsx(accounts)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+          >
+            <Download className="h-3.5 w-3.5" />
+            Template XLS
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowBulkModal(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0"
+          >
+            <FileSpreadsheet className="h-3.5 w-3.5" />
+            Import XLS
+          </button>
+          <button
+            type="button"
+            onClick={openCreateModal}
+            className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 whitespace-nowrap shrink-0"
+          >
+            <Plus className="h-4 w-4" />
+            Tambah Produk
+          </button>
         </div>
-        <button
-          type="button"
-          onClick={openCreateModal}
-          className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 whitespace-nowrap shrink-0"
-        >
-          <Plus className="h-4 w-4" />
-          Tambah Produk
-        </button>
       </div>
 
       {feedback && (
@@ -325,9 +361,6 @@ export const MyProductsView: React.FC<MyProductsViewProps> = ({
       {products.length === 0 ? (
         <div className="rounded-xl border border-slate-200 bg-white p-12 text-center">
           <p className="text-sm font-semibold text-slate-900">Belum ada produk</p>
-          <p className="mt-1 text-xs text-slate-500">
-            Tambahkan foto, judul, harga, dan deskripsi produk Anda untuk mulai diupload otomatis ke FB Marketplace.
-          </p>
           <button
             type="button"
             onClick={openCreateModal}
@@ -619,12 +652,12 @@ export const MyProductsView: React.FC<MyProductsViewProps> = ({
         </div>
       )}
 
-      {/* Modal Pilih Akun FB saat lebih dari 1 akun */}
+      {/* Modal Pilih Akun FB & Jadwal Upload */}
       {pickAccountProduct && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-900/50 p-4">
           <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 space-y-4">
             <div className="flex items-center justify-between">
-              <h2 className="text-base font-semibold text-slate-900">Pilih Akun Facebook</h2>
+              <h2 className="text-base font-semibold text-slate-900">Upload ke FB Marketplace</h2>
               <button
                 type="button"
                 onClick={() => setPickAccountProduct(null)}
@@ -633,22 +666,66 @@ export const MyProductsView: React.FC<MyProductsViewProps> = ({
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <p className="text-xs text-slate-600">
-              Produk <strong>{pickAccountProduct.name}</strong> akan diupload otomatis ke akun:
-            </p>
-            <select
-              aria-label="Pilih akun Facebook tujuan"
-              value={selectedAccountId}
-              onChange={(e) => setSelectedAccountId(e.target.value)}
-              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
-            >
-              {accounts.map((acc) => (
-                <option key={acc.id} value={acc.id}>
-                  {acc.account_name} ({acc.session_status === 'active' ? 'Terhubung' : 'Perlu Login'})
-                </option>
-              ))}
-            </select>
-            <div className="flex justify-end gap-2">
+            <p className="text-xs font-medium text-slate-800">{pickAccountProduct.name}</p>
+
+            <div className="space-y-1.5">
+              <div className="text-xs font-medium text-slate-700">Akun Tujuan</div>
+              <div className="max-h-40 space-y-1.5 overflow-y-auto rounded-lg border border-slate-200 p-2.5">
+                {accounts.map((acc) => (
+                  <label
+                    key={acc.id}
+                    className="flex cursor-pointer items-center justify-between rounded px-2 py-1.5 text-xs hover:bg-slate-50"
+                  >
+                    <span className="flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={selectedAccountIds.includes(acc.id)}
+                        onChange={() => toggleAccountSelection(acc.id)}
+                        className="rounded border-slate-300"
+                      />
+                      <span className="font-medium text-slate-900">{acc.account_name}</span>
+                    </span>
+                    <span
+                      className={`text-[11px] font-medium ${
+                        acc.session_status === 'active' ? 'text-emerald-700' : 'text-amber-700'
+                      }`}
+                    >
+                      {acc.session_status === 'active' ? 'Terhubung' : 'Perlu Login'}
+                    </span>
+                  </label>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label htmlFor="pub-schedule" className="block text-xs font-medium text-slate-700">
+                  Jadwal (Opsional)
+                </label>
+                <input
+                  id="pub-schedule"
+                  type="datetime-local"
+                  value={scheduleAt}
+                  onChange={(e) => setScheduleAt(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs focus:border-slate-900 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label htmlFor="pub-stagger" className="block text-xs font-medium text-slate-700">
+                  Jeda Antar Akun (Menit)
+                </label>
+                <input
+                  id="pub-stagger"
+                  type="number"
+                  min={1}
+                  value={staggerMinutes}
+                  onChange={(e) => setStaggerMinutes(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-mono focus:border-slate-900 focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
               <button
                 type="button"
                 onClick={() => setPickAccountProduct(null)}
@@ -658,18 +735,38 @@ export const MyProductsView: React.FC<MyProductsViewProps> = ({
               </button>
               <button
                 type="button"
-                disabled={publishingId === pickAccountProduct.id}
+                disabled={publishingId === pickAccountProduct.id || selectedAccountIds.length === 0}
                 onClick={() => {
-                  const chosen = accounts.find((a) => a.id === selectedAccountId);
-                  if (chosen) executeAutoPublish(pickAccountProduct, chosen);
+                  const chosen = accounts.filter((a) => selectedAccountIds.includes(a.id));
+                  executeAutoPublish(
+                    pickAccountProduct,
+                    chosen,
+                    scheduleAt || undefined,
+                    Math.max(1, Number(staggerMinutes || 10))
+                  );
                 }}
-                className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800"
+                className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50"
               >
-                Mulai Upload Otomatis
+                {scheduleAt ? 'Jadwalkan Upload' : 'Mulai Upload Otomatis'}
               </button>
             </div>
           </div>
         </div>
+      )}
+
+      {showBulkModal && (
+        <BulkXlsModal
+          userId={userId}
+          accessToken={accessToken}
+          workerUrl={workerUrl}
+          accounts={accounts}
+          onClose={() => setShowBulkModal(false)}
+          onSuccess={async () => {
+            setShowBulkModal(false);
+            await onRefresh();
+            onGoToQueue();
+          }}
+        />
       )}
     </div>
   );

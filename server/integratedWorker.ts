@@ -14,6 +14,16 @@ import {
   parseFacebookCookies,
   saveEncryptedAccountCookies,
 } from './cookieVault.js';
+import {
+  DEFAULT_DESKTOP_USER_AGENT,
+  humanBetween,
+  humanClickLocator,
+  humanPause,
+  humanScroll,
+  humanSleep,
+  humanTypeLocator,
+  STEALTH_INIT_SCRIPT,
+} from './humanize.js';
 
 const DEFAULT_PUBLIC_SUPABASE_URL = 'https://nrovjpkiuwpvimfbaooh.supabase.co';
 const DEFAULT_PUBLIC_SUPABASE_ANON_KEY =
@@ -143,6 +153,7 @@ const activeContexts = new Map<string, BrowserContext>();
 const contextLocks = new Map<string, Promise<unknown>>();
 const activeJobs = new Set<string>();
 const activeViewerCounts = new Map<string, number>();
+const lastPublishByAccount = new Map<string, number>();
 
 async function withAccountLock<T>(accountId: string, fn: (ctx: BrowserContext) => Promise<T>): Promise<T> {
   const prev = contextLocks.get(accountId) || Promise.resolve();
@@ -179,6 +190,9 @@ async function getOrLaunchAccountContext(accountId: string): Promise<BrowserCont
     headless: true,
     viewport: { width: 1024, height: 680 },
     deviceScaleFactor: 1,
+    locale: 'id-ID',
+    timezoneId: 'Asia/Jakarta',
+    userAgent: DEFAULT_DESKTOP_USER_AGENT,
     args: [
       '--no-sandbox',
       '--disable-dev-shm-usage',
@@ -188,6 +202,8 @@ async function getOrLaunchAccountContext(accountId: string): Promise<BrowserCont
       '--mute-audio',
     ],
   });
+
+  await context.addInitScript(STEALTH_INIT_SCRIPT).catch(() => {});
 
   activeContexts.set(accountId, context);
   context.on('close', () => {
@@ -312,23 +328,68 @@ function isAllowedRemoteImageUrl(rawUrl: string): boolean {
   }
 }
 
+function extractGoogleDriveFileId(rawUrl: string): string | null {
+  try {
+    const u = new URL(rawUrl);
+    if (!u.hostname.includes('drive.google.com') && !u.hostname.includes('docs.google.com')) {
+      return null;
+    }
+    const fileMatch = u.pathname.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
+    if (fileMatch?.[1]) return fileMatch[1];
+    const idParam = u.searchParams.get('id');
+    if (idParam) return idParam;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 async function downloadImagesToTemp(urls: string[], tempDir: string): Promise<string[]> {
   fs.mkdirSync(tempDir, { recursive: true });
   const files: string[] = [];
   for (let i = 0; i < Math.min(urls.length, 10); i++) {
-    const url = urls[i];
-    if (!isAllowedRemoteImageUrl(url)) continue;
-    try {
-      const resp = await fetch(url);
-      if (!resp.ok) continue;
-      const contentType = resp.headers.get('content-type') || 'image/jpeg';
-      const ext = contentType.includes('png') ? 'png' : contentType.includes('webp') ? 'webp' : 'jpg';
-      const arrBuf = await resp.arrayBuffer();
-      const filePath = path.join(tempDir, `photo-${i + 1}.${ext}`);
-      fs.writeFileSync(filePath, Buffer.from(arrBuf));
-      files.push(filePath);
-    } catch {
-      // Skip invalid photo
+    const raw = (urls[i] || '').trim();
+    if (!raw) continue;
+
+    // 1. Support inline Data URI / Base64 images directly
+    if (raw.startsWith('data:image/')) {
+      const m = raw.match(/^data:image\/([a-zA-Z0-9+.-]+);base64,([\s\S]+)$/);
+      if (m) {
+        const rawExt = m[1].toLowerCase();
+        const ext = rawExt.includes('png') ? 'png' : rawExt.includes('webp') ? 'webp' : 'jpg';
+        const filePath = path.join(tempDir, `photo-${i + 1}.${ext}`);
+        fs.writeFileSync(filePath, Buffer.from(m[2], 'base64'));
+        files.push(filePath);
+      }
+      continue;
+    }
+
+    // 2. Normalize Google Drive share links to direct download candidates
+    const driveId = extractGoogleDriveFileId(raw);
+    const candidates = driveId
+      ? [
+          `https://drive.google.com/uc?export=download&id=${driveId}`,
+          `https://lh3.googleusercontent.com/d/${driveId}`,
+        ]
+      : [raw];
+
+    for (const url of candidates) {
+      if (!isAllowedRemoteImageUrl(url)) continue;
+      try {
+        const resp = await fetch(url, { redirect: 'follow' });
+        if (!resp.ok) continue;
+        const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+        if (contentType.includes('text/html')) continue;
+        const ext = contentType.includes('png') ? 'png' : contentType.includes('webp') ? 'webp' : 'jpg';
+        const arrBuf = await resp.arrayBuffer();
+        if (arrBuf.byteLength === 0) continue;
+        const filePath = path.join(tempDir, `photo-${i + 1}.${ext}`);
+        fs.writeFileSync(filePath, Buffer.from(arrBuf));
+        files.push(filePath);
+        break;
+      } catch {
+        // Try next candidate
+      }
     }
   }
   return files;
@@ -339,9 +400,11 @@ async function fillFirstVisible(page: Page, selectors: string[], value: string):
     try {
       const loc = page.locator(sel).first();
       if ((await loc.count()) > 0 && (await loc.isVisible())) {
-        await loc.click({ timeout: 3000 });
-        await loc.fill(value, { timeout: 5000 });
-        return true;
+        const ok = await humanTypeLocator(page, loc, value);
+        if (ok) {
+          await humanPause(page, 220, 520);
+          return true;
+        }
       }
     } catch {
       // Next selector
@@ -359,22 +422,24 @@ async function selectDropdownOption(
     try {
       const trigger = page.locator(sel).first();
       if ((await trigger.count()) > 0 && (await trigger.isVisible())) {
-        await trigger.click({ timeout: 4000 });
-        await page.waitForTimeout(600);
+        await humanClickLocator(page, trigger);
+        await humanPause(page, 550, 1100);
         for (const text of candidateTexts) {
+          const escaped = text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
           const opt = page
             .locator('[role="option"], [role="menuitem"], [role="menuitemradio"], span')
-            .filter({ hasText: new RegExp(text, 'i') })
+            .filter({ hasText: new RegExp(escaped, 'i') })
             .first();
           if ((await opt.count()) > 0 && (await opt.isVisible())) {
-            await opt.click({ timeout: 3000 });
-            await page.waitForTimeout(300);
+            await humanClickLocator(page, opt);
+            await humanPause(page, 320, 680);
             return true;
           }
         }
         const fallbackOpt = page.locator('[role="option"], [role="menuitem"]').first();
         if ((await fallbackOpt.count()) > 0 && (await fallbackOpt.isVisible())) {
-          await fallbackOpt.click({ timeout: 3000 });
+          await humanClickLocator(page, fallbackOpt);
+          await humanPause(page, 280, 600);
           return true;
         }
       }
@@ -431,6 +496,19 @@ async function runPublishJob(db: SupabaseClient, jobId: string): Promise<void> {
 
   const tempDir = path.join(os.tmpdir(), `omni-upload-${jobId}`);
   try {
+    // Human cooldown between consecutive uploads on the same FB account
+    const prevPublishAt = lastPublishByAccount.get(job.account_id) || 0;
+    const minCooldownMs = humanBetween(45000, 85000);
+    const elapsedSincePrev = Date.now() - prevPublishAt;
+    if (prevPublishAt > 0 && elapsedSincePrev < minCooldownMs) {
+      const waitMs = minCooldownMs - elapsedSincePrev;
+      await updateJob(
+        { status: 'running', progress_step: 'Jeda Natural Anti-Spam', error_message: null },
+        { status: 'uploading', worker_status_detail: `Menunggu jeda natural ${Math.ceil(waitMs / 1000)} detik...` }
+      );
+      await humanSleep(waitMs, waitMs + 2500);
+    }
+
     await updateJob(
       { status: 'running', progress_step: 'Membuka Halaman FB Marketplace', error_message: null },
       { status: 'uploading', worker_status_detail: 'Membuka halaman pembuatan iklan FB...' }
@@ -447,7 +525,8 @@ async function runPublishJob(db: SupabaseClient, jobId: string): Promise<void> {
         waitUntil: 'domcontentloaded',
         timeout: 60000,
       });
-      await page.waitForTimeout(2500);
+      await humanPause(page, 2400, 4200);
+      await humanScroll(page, humanBetween(80, 180));
 
       const sessionCheck = await inspectFacebookSession(context, page);
       if (!sessionCheck.loggedIn) {
@@ -488,7 +567,7 @@ async function runPublishJob(db: SupabaseClient, jobId: string): Promise<void> {
         const fileInput = page.locator('input[type="file"][accept*="image"], input[type="file"]').first();
         if ((await fileInput.count()) > 0) {
           await fileInput.setInputFiles(localPhotoPaths);
-          await page.waitForTimeout(2000);
+          await humanPause(page, 2200, 3800);
         }
       }
 
@@ -502,26 +581,39 @@ async function runPublishJob(db: SupabaseClient, jobId: string): Promise<void> {
         ['input[aria-label*="Title" i]', 'input[aria-label*="Judul" i]', 'label:has-text("Title") input', 'label:has-text("Judul") input'],
         titleText
       );
+      await humanPause(page, 400, 900);
+
       await fillFirstVisible(
         page,
         ['input[aria-label*="Price" i]', 'input[aria-label*="Harga" i]', 'label:has-text("Price") input', 'label:has-text("Harga") input'],
         priceText
       );
+      await humanPause(page, 450, 950);
+
+      await humanScroll(page, humanBetween(160, 300));
+
       await selectDropdownOption(
         page,
         ['[aria-label*="Category" i]', '[aria-label*="Kategori" i]', 'label:has-text("Category")', 'label:has-text("Kategori")'],
-        [product.category_name || 'Miscellaneous', 'Lainnya', 'Miscellaneous', 'Electronics', 'Furniture']
+        [product.category_name || 'Lainnya', 'Elektronik', 'Barang Rumah Tangga', 'Lainnya', 'Miscellaneous']
       );
+      await humanPause(page, 450, 950);
+
       await selectDropdownOption(
         page,
         ['[aria-label*="Condition" i]', '[aria-label*="Kondisi" i]', 'label:has-text("Condition")', 'label:has-text("Kondisi")'],
         CONDITION_LABELS[product.condition] || CONDITION_LABELS.new
       );
+      await humanPause(page, 500, 1050);
+
+      await humanScroll(page, humanBetween(180, 340));
+
       await fillFirstVisible(
         page,
         ['textarea[aria-label*="Description" i]', 'textarea[aria-label*="Keterangan" i]', 'textarea[aria-label*="Deskripsi" i]', 'label:has-text("Description") textarea'],
         descriptionText
       );
+      await humanPause(page, 500, 1100);
 
       if (locationText) {
         const locFilled = await fillFirstVisible(
@@ -530,22 +622,23 @@ async function runPublishJob(db: SupabaseClient, jobId: string): Promise<void> {
           locationText
         );
         if (locFilled) {
-          await page.waitForTimeout(1200);
+          await humanPause(page, 1100, 1900);
           const suggestion = page.locator('[role="option"], [role="listbox"] [role="presentation"]').first();
           if ((await suggestion.count()) > 0 && (await suggestion.isVisible())) {
-            await suggestion.click().catch(() => {});
+            await humanClickLocator(page, suggestion);
+            await humanPause(page, 450, 850);
           }
         }
       }
 
-      await page.waitForTimeout(1000);
+      await humanPause(page, 900, 1800);
 
       const nextBtn = page
         .locator('[role="button"]:has-text("Next"), [role="button"]:has-text("Berikutnya"), button:has-text("Next"), button:has-text("Berikutnya")')
         .first();
       if ((await nextBtn.count()) > 0 && (await nextBtn.isVisible())) {
-        await nextBtn.click({ timeout: 5000 }).catch(() => {});
-        await page.waitForTimeout(1500);
+        await humanClickLocator(page, nextBtn);
+        await humanPause(page, 1400, 2400);
       }
 
       const publishBtn = page
@@ -571,8 +664,10 @@ async function runPublishJob(db: SupabaseClient, jobId: string): Promise<void> {
         return;
       }
 
-      await publishBtn.click({ timeout: 8000 });
-      await page.waitForTimeout(5000);
+      await humanPause(page, 800, 1600);
+      await humanClickLocator(page, publishBtn);
+      lastPublishByAccount.set(job.account_id, Date.now());
+      await humanPause(page, 4500, 6500);
 
       const postCheck = await inspectFacebookSession(context, page);
       if (postCheck.checkpoint || postCheck.captchaDetected) {
@@ -867,7 +962,7 @@ async function processOutboundQueue(db: SupabaseClient): Promise<number> {
           : 'https://www.facebook.com/marketplace/inbox';
 
         await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
-        await page.waitForTimeout(2000);
+        await humanPause(page, 1800, 3200);
 
         const session = await inspectFacebookSession(context, page);
         if (!session.loggedIn) {
@@ -879,8 +974,8 @@ async function processOutboundQueue(db: SupabaseClient): Promise<number> {
             .locator(`a:has-text("${String(row.recipient_name).replace(/"/g, '')}")`)
             .first();
           if ((await threadLink.count()) > 0) {
-            await threadLink.click();
-            await page.waitForTimeout(1500);
+            await humanClickLocator(page, threadLink);
+            await humanPause(page, 1200, 2200);
           }
         }
 
@@ -894,10 +989,10 @@ async function processOutboundQueue(db: SupabaseClient): Promise<number> {
           throw new Error('Kolom ketik pesan Facebook tidak ditemukan.');
         }
 
-        await composer.click({ timeout: 5000 });
-        await composer.pressSequentially(row.message_text, { delay: 12 });
+        await humanTypeLocator(page, composer, row.message_text, { clearFirst: false });
+        await humanPause(page, 350, 850);
         await page.keyboard.press('Enter');
-        await page.waitForTimeout(1500);
+        await humanPause(page, 1400, 2400);
 
         const sentAt = new Date().toISOString();
         await db
@@ -1177,12 +1272,23 @@ export function mountIntegratedWorker(app: express.Express, httpServer: http.Ser
       const jobId = assertValidUuid(String(req.body?.jobId || '').trim());
       const { data: job, error } = await db
         .from('publishing_jobs')
-        .select('id, owner_id')
+        .select('id, owner_id, scheduled_for, status')
         .eq('id', jobId)
         .single();
 
       if (error || !job || job.owner_id !== userId) {
         res.status(404).json({ error: 'Antrean upload tidak ditemukan.' });
+        return;
+      }
+
+      const scheduledAtMs = job.scheduled_for ? Date.parse(job.scheduled_for) : 0;
+      if (Number.isFinite(scheduledAtMs) && scheduledAtMs > Date.now() + 15000) {
+        res.status(202).json({
+          accepted: true,
+          scheduled: true,
+          scheduledFor: job.scheduled_for,
+          jobId,
+        });
         return;
       }
 
@@ -1192,9 +1298,40 @@ export function mountIntegratedWorker(app: express.Express, httpServer: http.Ser
           .catch((err) => console.error('[Integrated Publish Error]', err))
           .finally(() => activeJobs.delete(jobId));
       }
-      res.status(202).json({ accepted: true, jobId });
+      res.status(202).json({ accepted: true, scheduled: false, jobId });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Permintaan upload tidak valid.' });
+    }
+  });
+
+  app.post('/api/worker/publish-due', async (req, res) => {
+    try {
+      const { userId, db } = await authenticateRequest(req);
+      const nowIso = new Date().toISOString();
+      const { data: dueJobs, error } = await db
+        .from('publishing_jobs')
+        .select('id')
+        .eq('owner_id', userId)
+        .eq('status', 'pending')
+        .lte('scheduled_for', nowIso)
+        .order('scheduled_for', { ascending: true })
+        .limit(10);
+
+      if (error) throw error;
+
+      let triggered = 0;
+      for (const job of dueJobs || []) {
+        if (!activeJobs.has(job.id)) {
+          activeJobs.add(job.id);
+          triggered += 1;
+          runPublishJob(db, job.id)
+            .catch((err) => console.error('[Due Publish Error]', err))
+            .finally(() => activeJobs.delete(job.id));
+        }
+      }
+      res.json({ triggered });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal menjalankan antrean terjadwal.' });
     }
   });
 

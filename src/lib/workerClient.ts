@@ -166,10 +166,19 @@ export async function triggerWorkerPublish(
   workerUrl: string,
   accessToken: string,
   jobId: string
-): Promise<void> {
-  await workerFetch(workerUrl, `/api/publish`, accessToken, {
+): Promise<{ accepted: boolean; scheduled?: boolean; scheduledFor?: string }> {
+  return workerFetch(workerUrl, `/api/publish`, accessToken, {
     method: 'POST',
     body: JSON.stringify({ jobId }),
+  });
+}
+
+export async function triggerWorkerPublishDue(
+  workerUrl: string,
+  accessToken: string
+): Promise<{ triggered: number }> {
+  return workerFetch(workerUrl, `/api/publish-due`, accessToken, {
+    method: 'POST',
   });
 }
 

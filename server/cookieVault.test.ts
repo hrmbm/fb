@@ -78,3 +78,28 @@ test('encryptCookiesPayload and decryptCookiesPayload round-trip safely with AES
   assert.equal(decrypted.length, 2);
   assert.equal(decrypted[1].value, 'secret_val');
 });
+
+test('parseFacebookCookies parses Chrome DevTools TSV table format with ISO dates and checkmarks', () => {
+  const devtoolsTsv = [
+    'c_user\t100057297716674\t.facebook.com\t/\t2027-12-13T08:43:21.334Z\t21\t\t✓\tNone\t\t\tMedium',
+    'presence\tC%7B%7D\t.facebook.com\t/\tSession\t75\t\t✓\t\t\t\tMedium',
+    'ps_l\t1\t.facebook.com\t/\t2028-01-17T08:43:19.033Z\t5\t✓\t✓\tLax\t\t\tMedium',
+    'xs\t26%3Atoken\t.facebook.com\t/\t2027-12-13T08:43:21.334Z\t96\t✓\t✓\tNone\t\t\tMedium',
+  ].join('\n');
+
+  const cookies = parseFacebookCookies(devtoolsTsv);
+  assert.equal(cookies.length, 4);
+  const cUser = cookies.find((c) => c.name === 'c_user');
+  const psL = cookies.find((c) => c.name === 'ps_l');
+  const xs = cookies.find((c) => c.name === 'xs');
+  assert.equal(cUser?.value, '100057297716674');
+  assert.equal(cUser?.httpOnly, false);
+  assert.equal(cUser?.secure, true);
+  assert.equal(cUser?.sameSite, 'None');
+  assert.ok((cUser?.expires ?? 0) > 1790000000);
+  assert.equal(psL?.httpOnly, true);
+  assert.equal(psL?.sameSite, 'Lax');
+  assert.equal(xs?.httpOnly, true);
+  assert.equal(xs?.secure, true);
+});
+

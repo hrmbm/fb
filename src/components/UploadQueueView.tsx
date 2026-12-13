@@ -6,11 +6,16 @@ import {
   ExternalLink,
   Loader2,
   Monitor,
+  Play,
   RefreshCw,
   Trash2,
 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
-import { openRemoteLoginBrowser, triggerWorkerPublish } from '../lib/workerClient';
+import {
+  openRemoteLoginBrowser,
+  triggerWorkerPublish,
+  triggerWorkerPublishDue,
+} from '../lib/workerClient';
 import type {
   ListingRow,
   PublishingJobRow,
@@ -104,7 +109,12 @@ export const UploadQueueView: React.FC<UploadQueueViewProps> = ({
     try {
       await supabase
         .from('publishing_jobs')
-        .update({ status: 'pending', progress_step: 'Menunggu', error_message: null })
+        .update({
+          status: 'pending',
+          progress_step: 'Menunggu',
+          scheduled_for: new Date().toISOString(),
+          error_message: null,
+        })
         .eq('id', job.id);
       if (job.listing_id) {
         await supabase
@@ -123,6 +133,20 @@ export const UploadQueueView: React.FC<UploadQueueViewProps> = ({
     }
   };
 
+  const handleRunDueJobs = async () => {
+    if (!workerUrl) return;
+    setBusyJobId('due');
+    setErrorMsg(null);
+    try {
+      await triggerWorkerPublishDue(workerUrl, accessToken);
+      await onRefresh();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal menjalankan antrean terjadwal.');
+    } finally {
+      setBusyJobId(null);
+    }
+  };
+
   const handleDeleteJob = async (job: PublishingJobRow) => {
     setBusyJobId(job.id);
     try {
@@ -133,25 +157,37 @@ export const UploadQueueView: React.FC<UploadQueueViewProps> = ({
     }
   };
 
+  const hasDueJobs = jobs.some(
+    (j) => j.status === 'pending' && Date.parse(j.scheduled_for) <= Date.now()
+  );
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col gap-3 border-b border-slate-200 pb-5 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h1 className="text-xl font-bold tracking-tight text-slate-900">
-            Antrean &amp; Status Upload
-          </h1>
-          <p className="mt-1 text-sm text-slate-600">
-            Pantau progres upload produk ke Facebook Marketplace secara real-time beserta tautan iklan asli.
-          </p>
+        <h1 className="text-xl font-bold tracking-tight text-slate-900">
+          Antrean &amp; Status Upload
+        </h1>
+        <div className="flex items-center gap-2 shrink-0">
+          {hasDueJobs && workerUrl && (
+            <button
+              type="button"
+              disabled={busyJobId === 'due'}
+              onClick={handleRunDueJobs}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <Play className="h-3.5 w-3.5" />
+              Jalankan Antrean
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onRefresh}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            Muat Ulang
+          </button>
         </div>
-        <button
-          type="button"
-          onClick={onRefresh}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
-        >
-          <RefreshCw className="h-3.5 w-3.5" />
-          Muat Ulang
-        </button>
       </div>
 
       {errorMsg && (
@@ -163,9 +199,6 @@ export const UploadQueueView: React.FC<UploadQueueViewProps> = ({
       {jobs.length === 0 ? (
         <div className="rounded-xl border border-slate-200 bg-white p-12 text-center">
           <p className="text-sm font-semibold text-slate-900">Belum ada antrean upload</p>
-          <p className="mt-1 text-xs text-slate-500">
-            Buka menu Produk Saya lalu klik &quot;Upload Otomatis ke FB Marketplace&quot; pada produk Anda.
-          </p>
           <button
             type="button"
             onClick={onGoToProducts}
@@ -194,7 +227,7 @@ export const UploadQueueView: React.FC<UploadQueueViewProps> = ({
                     <span>Akun: {acc?.account_name || 'Tidak diketahui'}</span>
                     <span aria-hidden="true">·</span>
                     <span className="font-mono tabular-nums">
-                      {new Date(job.created_at).toLocaleString('id-ID')}
+                      Jadwal: {new Date(job.scheduled_for).toLocaleString('id-ID')}
                     </span>
                   </div>
 
