@@ -19,6 +19,9 @@ export interface SocialAccountRow {
   last_manually_verified_at: string | null;
   last_checked_at: string | null;
   novnc_active?: boolean;
+  has_saved_cookies?: boolean;
+  cookies_updated_at?: string | null;
+  login_method?: 'browser' | 'cookies';
   location: string | null;
   notes: string | null;
   created_at: string;

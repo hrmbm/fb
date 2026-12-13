@@ -12,6 +12,7 @@ interface RemoteBrowserModalProps {
   workerUrl: string;
   accessToken: string;
   onClose: () => void;
+  onSwitchToCookies?: (accountId: string) => void;
   onStatusUpdated: () => Promise<void>;
 }
 
@@ -22,6 +23,7 @@ export const RemoteBrowserModal: React.FC<RemoteBrowserModalProps> = ({
   workerUrl,
   accessToken,
   onClose,
+  onSwitchToCookies,
   onStatusUpdated,
 }) => {
   const [checking, setChecking] = useState(false);
@@ -70,11 +72,21 @@ export const RemoteBrowserModal: React.FC<RemoteBrowserModalProps> = ({
               Layar Browser Remote · {accountName}
             </h2>
             <p className="text-xs text-slate-500">
-              Ketik login Facebook / 2FA langsung di layar ini. Kata sandi tidak disimpan di database.
+              Ketik login Facebook / 2FA langsung di layar ini, atau pakai Cookies jika terhalang 2FA.
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {onSwitchToCookies && (
+              <button
+                type="button"
+                onClick={() => onSwitchToCookies(accountId)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0"
+              >
+                Terkena 2FA? Pakai Cookies
+              </button>
+            )}
+
             <button
               type="button"
               onClick={handleCheckLogin}

@@ -45,6 +45,7 @@ export default function App() {
     account: SocialAccountRow;
     viewerUrl: string;
   } | null>(null);
+  const [cookieAccountTrigger, setCookieAccountTrigger] = useState<string | null>(null);
 
   const [showAccountDialog, setShowAccountDialog] = useState(false);
   const [newPassword, setNewPassword] = useState('');
@@ -261,6 +262,8 @@ export default function App() {
                   accessToken={session.access_token}
                   workerUrl={workerUrl}
                   accounts={data.accounts}
+                  initialCookieAccountId={cookieAccountTrigger}
+                  onClearInitialCookieAccount={() => setCookieAccountTrigger(null)}
                   onRefresh={refresh}
                   onOpenViewer={(account, viewerUrl) => setRemoteViewer({ account, viewerUrl })}
                 />
@@ -320,6 +323,11 @@ export default function App() {
           workerUrl={workerUrl}
           accessToken={session.access_token}
           onClose={() => setRemoteViewer(null)}
+          onSwitchToCookies={(accId) => {
+            setRemoteViewer(null);
+            setActiveMenu('accounts');
+            setCookieAccountTrigger(accId);
+          }}
           onStatusUpdated={refresh}
         />
       )}

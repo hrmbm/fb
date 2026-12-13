@@ -1,5 +1,4 @@
-import dotenv from 'dotenv';
-dotenv.config({ override: true });
+import './server/loadEnv.js';
 import express from 'express';
 import http from 'node:http';
 import path from 'node:path';

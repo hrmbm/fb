@@ -120,6 +120,38 @@ export async function checkRemoteLoginStatus(
   );
 }
 
+export interface WorkerImportCookiesResponse extends WorkerCheckLoginResponse {
+  cookieCount: number;
+  persistentSaved: boolean;
+}
+
+export async function importFacebookCookies(
+  workerUrl: string,
+  accessToken: string,
+  accountId: string,
+  cookies: string
+): Promise<WorkerImportCookiesResponse> {
+  return workerFetch<WorkerImportCookiesResponse>(
+    workerUrl,
+    `/api/accounts/${accountId}/import-cookies`,
+    accessToken,
+    {
+      method: 'POST',
+      body: JSON.stringify({ cookies }),
+    }
+  );
+}
+
+export async function clearFacebookCookies(
+  workerUrl: string,
+  accessToken: string,
+  accountId: string
+): Promise<void> {
+  await workerFetch(workerUrl, `/api/accounts/${accountId}/clear-cookies`, accessToken, {
+    method: 'POST',
+  });
+}
+
 export async function closeRemoteBrowser(
   workerUrl: string,
   accessToken: string,

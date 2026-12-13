@@ -1,18 +1,22 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
+  Cookie,
   LogIn,
   Monitor,
   Plus,
   RefreshCw,
   ShieldAlert,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import type { SocialAccountRow } from '../types/workspace';
 import {
   checkRemoteLoginStatus,
+  clearFacebookCookies,
+  importFacebookCookies,
   openRemoteLoginBrowser,
 } from '../lib/workerClient';
 
@@ -21,6 +25,8 @@ interface FacebookAccountsViewProps {
   accessToken: string;
   workerUrl: string;
   accounts: SocialAccountRow[];
+  initialCookieAccountId?: string | null;
+  onClearInitialCookieAccount?: () => void;
   onRefresh: () => Promise<void>;
   onOpenViewer: (account: SocialAccountRow, viewerUrl: string) => void;
 }
@@ -30,6 +36,8 @@ export const FacebookAccountsView: React.FC<FacebookAccountsViewProps> = ({
   accessToken,
   workerUrl,
   accounts,
+  initialCookieAccountId,
+  onClearInitialCookieAccount,
   onRefresh,
   onOpenViewer,
 }) => {
@@ -40,6 +48,24 @@ export const FacebookAccountsView: React.FC<FacebookAccountsViewProps> = ({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
+
+  const [cookieModalAcc, setCookieModalAcc] = useState<SocialAccountRow | null>(null);
+  const [cookieText, setCookieText] = useState('');
+  const [importingCookies, setImportingCookies] = useState(false);
+  const [clearingCookies, setClearingCookies] = useState(false);
+  const [cookieError, setCookieError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!initialCookieAccountId) return;
+    const found = accounts.find((a) => a.id === initialCookieAccountId);
+    if (found) {
+      setCookieError(null);
+      setCookieText('');
+      setCookieModalAcc(found);
+      onClearInitialCookieAccount?.();
+    }
+  }, [initialCookieAccountId, accounts, onClearInitialCookieAccount]);
 
   const handleCreateAccount = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -49,6 +75,7 @@ export const FacebookAccountsView: React.FC<FacebookAccountsViewProps> = ({
     }
     setSaving(true);
     setErrorMsg(null);
+    setSuccessMsg(null);
     try {
       const { error } = await supabase.from('social_accounts').insert({
         owner_id: userId,
@@ -73,6 +100,7 @@ export const FacebookAccountsView: React.FC<FacebookAccountsViewProps> = ({
   const handleOpenBrowserLogin = async (acc: SocialAccountRow) => {
     setBusyId(acc.id);
     setErrorMsg(null);
+    setSuccessMsg(null);
     try {
       const res = await openRemoteLoginBrowser(workerUrl, accessToken, acc.id);
       await onRefresh();
@@ -87,6 +115,7 @@ export const FacebookAccountsView: React.FC<FacebookAccountsViewProps> = ({
   const handleCheckStatus = async (acc: SocialAccountRow) => {
     setBusyId(acc.id);
     setErrorMsg(null);
+    setSuccessMsg(null);
     try {
       await checkRemoteLoginStatus(workerUrl, accessToken, acc.id);
       await onRefresh();
@@ -94,6 +123,61 @@ export const FacebookAccountsView: React.FC<FacebookAccountsViewProps> = ({
       setErrorMsg(err instanceof Error ? err.message : 'Gagal mengecek status login.');
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const handleImportCookies = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!cookieModalAcc) return;
+    if (!cookieText.trim()) {
+      setCookieError('Tempel cookies Facebook atau pilih file JSON/TXT terlebih dahulu.');
+      return;
+    }
+    setImportingCookies(true);
+    setCookieError(null);
+    setSuccessMsg(null);
+    try {
+      const res = await importFacebookCookies(workerUrl, accessToken, cookieModalAcc.id, cookieText);
+      await onRefresh();
+      setCookieText('');
+      setCookieModalAcc(null);
+      setSuccessMsg(
+        `Akun "${cookieModalAcc.account_name}" berhasil terhubung via cookies (${res.cookieCount} cookies tersimpan persisten).`
+      );
+    } catch (err) {
+      setCookieError(err instanceof Error ? err.message : 'Gagal mengimpor cookies Facebook.');
+    } finally {
+      setImportingCookies(false);
+    }
+  };
+
+  const handleClearCookies = async () => {
+    if (!cookieModalAcc) return;
+    setClearingCookies(true);
+    setCookieError(null);
+    try {
+      await clearFacebookCookies(workerUrl, accessToken, cookieModalAcc.id);
+      await onRefresh();
+      setCookieModalAcc(null);
+      setSuccessMsg(`Cookies untuk "${cookieModalAcc.account_name}" telah dihapus.`);
+    } catch (err) {
+      setCookieError(err instanceof Error ? err.message : 'Gagal menghapus cookies.');
+    } finally {
+      setClearingCookies(false);
+    }
+  };
+
+  const handleCookieFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const content = await file.text();
+      setCookieText(content);
+      setCookieError(null);
+    } catch {
+      setCookieError('Gagal membaca file cookies.');
+    } finally {
+      e.target.value = '';
     }
   };
 
@@ -143,7 +227,7 @@ export const FacebookAccountsView: React.FC<FacebookAccountsViewProps> = ({
         <div>
           <h1 className="text-xl font-bold tracking-tight text-slate-900">Akun Facebook</h1>
           <p className="mt-1 text-sm text-slate-600">
-            Hubungkan akun Facebook Anda melalui browser remote langsung dari halaman ini.
+            Hubungkan akun Facebook melalui browser remote atau impor cookies agar sesi tetap tersimpan tanpa login ulang atau 2FA.
           </p>
         </div>
         <button
@@ -165,11 +249,17 @@ export const FacebookAccountsView: React.FC<FacebookAccountsViewProps> = ({
         </div>
       )}
 
+      {successMsg && (
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-800">
+          {successMsg}
+        </div>
+      )}
+
       {accounts.length === 0 ? (
         <div className="rounded-xl border border-slate-200 bg-white p-12 text-center">
           <p className="text-sm font-semibold text-slate-900">Belum ada akun Facebook</p>
           <p className="mt-1 text-xs text-slate-500">
-            Tambahkan akun Facebook pertama Anda, lalu klik &quot;Buka Browser &amp; Login FB&quot; untuk mulai masuk.
+            Tambahkan akun Facebook pertama Anda, lalu masuk melalui browser remote atau impor cookies FB dari PC Anda.
           </p>
           <button
             type="button"
@@ -196,6 +286,14 @@ export const FacebookAccountsView: React.FC<FacebookAccountsViewProps> = ({
                   </div>
                   <div className="flex flex-wrap items-center gap-x-2 text-xs text-slate-500">
                     <span>{acc.location || 'Lokasi belum diatur'}</span>
+                    {acc.has_saved_cookies && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-medium text-slate-700">
+                          Cookies persisten tersimpan ({acc.login_method === 'cookies' ? 'via Cookies' : 'via Browser'})
+                        </span>
+                      </>
+                    )}
                     {acc.last_manually_verified_at && (
                       <>
                         <span aria-hidden="true">·</span>
@@ -216,6 +314,20 @@ export const FacebookAccountsView: React.FC<FacebookAccountsViewProps> = ({
                   >
                     <Monitor className="h-3.5 w-3.5" />
                     {isBusy ? 'Membuka Browser...' : 'Buka Browser & Login FB'}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => {
+                      setCookieError(null);
+                      setCookieText('');
+                      setCookieModalAcc(acc);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    <Cookie className="h-3.5 w-3.5" />
+                    Login via Cookies
                   </button>
 
                   <button
@@ -324,6 +436,105 @@ export const FacebookAccountsView: React.FC<FacebookAccountsViewProps> = ({
               >
                 {saving ? 'Menyimpan...' : 'Simpan Akun'}
               </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {cookieModalAcc && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4">
+          <form
+            onSubmit={handleImportCookies}
+            className="w-full max-w-xl rounded-xl border border-slate-200 bg-white p-6 space-y-4"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900">
+                  Login via Cookies · {cookieModalAcc.account_name}
+                </h2>
+                <p className="mt-1 text-xs text-slate-600">
+                  Cocok jika akun terkena 2FA di server. Cookies terenkripsi disimpan persisten di akun ini sehingga Anda tidak perlu login ulang lagi.
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Tutup modal cookies"
+                onClick={() => setCookieModalAcc(null)}
+                className="rounded p-1 text-slate-400 hover:text-slate-700"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700 space-y-1">
+              <div className="font-semibold text-slate-900">Cara ambil cookies dari browser PC Anda:</div>
+              <p>1. Buka Facebook yang sudah login normal di Chrome/Edge Anda.</p>
+              <p>2. Ekspor cookies memakai ekstensi <strong>Cookie-Editor</strong> (Export → JSON) atau file <strong>cookies.txt</strong> (Netscape), atau salin header <code className="font-mono">c_user=...; xs=...</code>.</p>
+              <p>3. Tempel hasilnya di bawah (wajib memuat <code className="font-mono">c_user</code> dan <code className="font-mono">xs</code>).</p>
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <label htmlFor="fb-cookies-input" className="text-xs font-medium text-slate-700">
+                  Data Cookies Facebook (JSON / Netscape / Header)
+                </label>
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50">
+                  <Upload className="h-3.5 w-3.5" />
+                  Pilih File .json / .txt
+                  <input
+                    type="file"
+                    accept=".json,.txt,application/json,text/plain"
+                    onChange={handleCookieFileUpload}
+                    className="hidden"
+                  />
+                </label>
+              </div>
+              <textarea
+                id="fb-cookies-input"
+                rows={7}
+                value={cookieText}
+                onChange={(e) => setCookieText(e.target.value)}
+                placeholder='Contoh JSON: [{"name":"c_user","value":"1000...","domain":".facebook.com"}, ...]'
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+
+            {cookieError && (
+              <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                {cookieError}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+              <div>
+                {cookieModalAcc.has_saved_cookies && (
+                  <button
+                    type="button"
+                    disabled={clearingCookies || importingCookies}
+                    onClick={handleClearCookies}
+                    className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-700 hover:bg-red-100 disabled:opacity-50"
+                  >
+                    {clearingCookies ? 'Menghapus...' : 'Hapus Cookies Tersimpan'}
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setCookieModalAcc(null)}
+                  className="rounded-lg border border-slate-300 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={importingCookies || clearingCookies}
+                  className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+                >
+                  {importingCookies ? 'Memverifikasi Cookies...' : 'Simpan & Hubungkan'}
+                </button>
+              </div>
             </div>
           </form>
         </div>

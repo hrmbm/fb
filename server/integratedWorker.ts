@@ -8,6 +8,12 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { chromium, type BrowserContext, type CDPSession, type Page } from 'playwright';
 import { WebSocketServer, WebSocket } from 'ws';
 import { renderLiveViewerHtml } from './liveViewerHtml.js';
+import {
+  deleteEncryptedAccountCookies,
+  loadEncryptedAccountCookies,
+  parseFacebookCookies,
+  saveEncryptedAccountCookies,
+} from './cookieVault.js';
 
 const DEFAULT_PUBLIC_SUPABASE_URL = 'https://nrovjpkiuwpvimfbaooh.supabase.co';
 const DEFAULT_PUBLIC_SUPABASE_ANON_KEY =
@@ -72,8 +78,7 @@ function resolveAccountProfileDir(accountId: string): string {
   assertValidUuid(accountId);
   fs.mkdirSync(PROFILE_BASE_DIR, { recursive: true });
   const target = path.resolve(PROFILE_BASE_DIR, accountId);
-  const rel = path.relative(PROFILE_BASE_DIR, target);
-  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+  if (!target.startsWith(PROFILE_BASE_DIR + path.sep)) {
     throw new Error('Path profil tidak valid.');
   }
   fs.mkdirSync(target, { recursive: true });
@@ -137,6 +142,7 @@ async function authenticateRequest(req: express.Request): Promise<AuthResult> {
 const activeContexts = new Map<string, BrowserContext>();
 const contextLocks = new Map<string, Promise<unknown>>();
 const activeJobs = new Set<string>();
+const activeViewerCounts = new Map<string, number>();
 
 async function withAccountLock<T>(accountId: string, fn: (ctx: BrowserContext) => Promise<T>): Promise<T> {
   const prev = contextLocks.get(accountId) || Promise.resolve();
@@ -171,11 +177,15 @@ async function getOrLaunchAccountContext(accountId: string): Promise<BrowserCont
   const userDataDir = resolveAccountProfileDir(accountId);
   const context = await chromium.launchPersistentContext(userDataDir, {
     headless: true,
-    viewport: { width: 1280, height: 800 },
+    viewport: { width: 1024, height: 680 },
+    deviceScaleFactor: 1,
     args: [
       '--no-sandbox',
       '--disable-dev-shm-usage',
       '--disable-blink-features=AutomationControlled',
+      '--disable-background-timer-throttling',
+      '--disable-renderer-backgrounding',
+      '--mute-audio',
     ],
   });
 
@@ -185,6 +195,18 @@ async function getOrLaunchAccountContext(accountId: string): Promise<BrowserCont
       activeContexts.delete(accountId);
     }
   });
+
+  if (supabaseAdmin) {
+    const existingCookies = await context.cookies('https://www.facebook.com').catch(() => []);
+    const hasCUserOnDisk = existingCookies.some((c) => c.name === 'c_user' && Boolean(c.value));
+    if (!hasCUserOnDisk) {
+      const savedCookies = await loadEncryptedAccountCookies(supabaseAdmin, accountId);
+      if (savedCookies && savedCookies.length > 0) {
+        await context.addCookies(savedCookies).catch(() => {});
+      }
+    }
+  }
+
   return context;
 }
 
@@ -935,7 +957,14 @@ export function mountIntegratedWorker(app: express.Express, httpServer: http.Ser
           await page.goto('https://www.facebook.com/', { waitUntil: 'domcontentloaded', timeout: 45000 });
         }
         await page.waitForTimeout(1000);
-        return inspectFacebookSession(context, page);
+        const resCheck = await inspectFacebookSession(context, page);
+        if (resCheck.loggedIn && supabaseAdmin) {
+          const liveCookies = await context.cookies('https://www.facebook.com').catch(() => []);
+          if (liveCookies.length > 0) {
+            await saveEncryptedAccountCookies(supabaseAdmin, accountId, acc.owner_id, liveCookies, 'browser').catch(() => {});
+          }
+        }
+        return resCheck;
       });
 
       await db
@@ -982,7 +1011,14 @@ export function mountIntegratedWorker(app: express.Express, httpServer: http.Ser
           });
         }
         await page.waitForTimeout(1000);
-        return inspectFacebookSession(context, page);
+        const resCheck = await inspectFacebookSession(context, page);
+        if (resCheck.loggedIn && supabaseAdmin) {
+          const liveCookies = await context.cookies('https://www.facebook.com').catch(() => []);
+          if (liveCookies.length > 0) {
+            await saveEncryptedAccountCookies(supabaseAdmin, accountId, acc.owner_id, liveCookies, 'browser').catch(() => {});
+          }
+        }
+        return resCheck;
       });
 
       await db
@@ -1000,6 +1036,113 @@ export function mountIntegratedWorker(app: express.Express, httpServer: http.Ser
     }
   });
 
+  app.post('/api/worker/accounts/:accountId/import-cookies', async (req, res) => {
+    try {
+      const { userId, db } = await authenticateRequest(req);
+      const accountId = assertValidUuid(String(req.params.accountId));
+      const { data: acc, error } = await db
+        .from('social_accounts')
+        .select('id, owner_id')
+        .eq('id', accountId)
+        .single();
+      if (error || !acc || acc.owner_id !== userId) {
+        res.status(404).json({ error: 'Akun Facebook tidak ditemukan.' });
+        return;
+      }
+
+      const rawCookies = typeof req.body?.cookies === 'string' ? req.body.cookies : '';
+      const parsedCookies = parseFacebookCookies(rawCookies);
+
+      const result = await withAccountLock(accountId, async (context) => {
+        await context.clearCookies();
+        await context.addCookies(parsedCookies);
+
+        const page = context.pages()[0] || (await context.newPage());
+        await page.goto('https://www.facebook.com/marketplace/', {
+          waitUntil: 'domcontentloaded',
+          timeout: 45000,
+        });
+        await page.waitForTimeout(2500);
+
+        const session = await inspectFacebookSession(context, page);
+        const liveCookies = await context.cookies('https://www.facebook.com').catch(() => []);
+        return { session, liveCookies };
+      });
+
+      const nowIso = new Date().toISOString();
+      await db
+        .from('social_accounts')
+        .update({
+          session_status: result.session.sessionStatus,
+          last_checked_at: nowIso,
+          ...(result.session.loggedIn ? { last_manually_verified_at: nowIso } : {}),
+        })
+        .eq('id', accountId);
+
+      if (!result.session.loggedIn) {
+        const errMsg = result.session.checkpoint
+          ? 'Cookies diterima, tetapi Facebook meminta verifikasi keamanan / checkpoint. Buka Live Browser untuk menyelesaikannya.'
+          : 'Cookies ditolak atau sudah kedaluwarsa oleh Facebook. Pastikan Anda menyalin cookies terbaru dari browser yang sedang login Facebook.';
+        res.status(400).json({ error: errMsg, ...result.session });
+        return;
+      }
+
+      const cookiesToPersist =
+        result.liveCookies.some((c) => c.name === 'c_user') ? result.liveCookies : parsedCookies;
+      if (supabaseAdmin) {
+        await saveEncryptedAccountCookies(supabaseAdmin, accountId, userId, cookiesToPersist, 'cookies');
+      }
+
+      res.json({
+        ...result.session,
+        cookieCount: cookiesToPersist.length,
+        persistentSaved: Boolean(supabaseAdmin),
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal mengimpor cookies Facebook.' });
+    }
+  });
+
+  app.post('/api/worker/accounts/:accountId/clear-cookies', async (req, res) => {
+    try {
+      const { userId, db } = await authenticateRequest(req);
+      const accountId = assertValidUuid(String(req.params.accountId));
+      const { data: acc, error } = await db
+        .from('social_accounts')
+        .select('id, owner_id')
+        .eq('id', accountId)
+        .single();
+      if (error || !acc || acc.owner_id !== userId) {
+        res.status(404).json({ error: 'Akun Facebook tidak ditemukan.' });
+        return;
+      }
+
+      await closeAccountContext(accountId);
+      const profileDir = resolveAccountProfileDir(accountId);
+      fs.rmSync(profileDir, { recursive: true, force: true });
+      fs.mkdirSync(profileDir, { recursive: true });
+
+      if (supabaseAdmin) {
+        await deleteEncryptedAccountCookies(supabaseAdmin, accountId, userId);
+      } else {
+        await db
+          .from('social_accounts')
+          .update({
+            has_saved_cookies: false,
+            cookies_updated_at: null,
+            login_method: 'browser',
+            session_status: 'logged_out',
+          })
+          .eq('id', accountId)
+          .eq('owner_id', userId);
+      }
+
+      res.json({ cleared: true });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal menghapus cookies tersimpan.' });
+    }
+  });
+
   app.post('/api/worker/accounts/:accountId/close-browser', async (req, res) => {
     try {
       const { userId, db } = await authenticateRequest(req);
@@ -1012,6 +1155,13 @@ export function mountIntegratedWorker(app: express.Express, httpServer: http.Ser
       if (error || !acc || acc.owner_id !== userId) {
         res.status(404).json({ error: 'Akun Facebook tidak ditemukan.' });
         return;
+      }
+      const ctx = activeContexts.get(accountId);
+      if (ctx && supabaseAdmin) {
+        const liveCookies = await ctx.cookies('https://www.facebook.com').catch(() => []);
+        if (liveCookies.some((c) => c.name === 'c_user' && Boolean(c.value))) {
+          await saveEncryptedAccountCookies(supabaseAdmin, accountId, acc.owner_id, liveCookies, 'browser').catch(() => {});
+        }
       }
       await closeAccountContext(accountId);
       await db.from('social_accounts').update({ novnc_active: false }).eq('id', accountId);
@@ -1116,10 +1266,28 @@ export function mountIntegratedWorker(app: express.Express, httpServer: http.Ser
   wss.on('connection', async (ws: WebSocket, meta: { userId: string; accountId: string }) => {
     let cdp: CDPSession | null = null;
     let urlInterval: NodeJS.Timeout | null = null;
+    let flushTimer: NodeJS.Timeout | null = null;
     let currentPage: Page | null = null;
+    let cleaned = false;
+    let lastSentUrl = '';
+    let lastFrameSentAt = 0;
+    let pendingFrameBuf: Buffer | null = null;
+    let inputQueue: Promise<void> = Promise.resolve();
+
+    activeViewerCounts.set(meta.accountId, (activeViewerCounts.get(meta.accountId) || 0) + 1);
 
     const cleanup = async () => {
+      if (cleaned) return;
+      cleaned = true;
+      const nextCount = Math.max(0, (activeViewerCounts.get(meta.accountId) || 1) - 1);
+      if (nextCount === 0) {
+        activeViewerCounts.delete(meta.accountId);
+      } else {
+        activeViewerCounts.set(meta.accountId, nextCount);
+      }
       if (urlInterval) clearInterval(urlInterval);
+      if (flushTimer) clearTimeout(flushTimer);
+      pendingFrameBuf = null;
       if (cdp) {
         await cdp.send('Page.stopScreencast').catch(() => {});
         await cdp.detach().catch(() => {});
@@ -1130,88 +1298,148 @@ export function mountIntegratedWorker(app: express.Express, httpServer: http.Ser
     try {
       const context = await getOrLaunchAccountContext(meta.accountId);
       currentPage = context.pages()[0] || (await context.newPage());
+      const vp = currentPage.viewportSize();
+      if (!vp || vp.width !== 1024 || vp.height !== 680) {
+        await currentPage.setViewportSize({ width: 1024, height: 680 }).catch(() => {});
+      }
       if (!currentPage.url().includes('facebook.com')) {
-        await currentPage.goto('https://www.facebook.com/', { waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
+        await currentPage
+          .goto('https://www.facebook.com/', { waitUntil: 'domcontentloaded', timeout: 45000 })
+          .catch(() => {});
       }
 
-      const sendMeta = () => {
-        if (ws.readyState === WebSocket.OPEN && currentPage) {
-          ws.send(
-            JSON.stringify({
-              type: 'meta',
-              url: currentPage.url(),
-              width: 1280,
-              height: 800,
-            })
-          );
+      const sendMeta = (force = false) => {
+        if (ws.readyState !== WebSocket.OPEN || !currentPage) return;
+        const currentUrl = currentPage.url();
+        if (!force && currentUrl === lastSentUrl) return;
+        lastSentUrl = currentUrl;
+        ws.send(
+          JSON.stringify({
+            type: 'meta',
+            url: currentUrl,
+            width: 1024,
+            height: 680,
+          })
+        );
+      };
+
+      const MIN_FRAME_INTERVAL_MS = 90;
+      const MAX_WS_BUFFERED_BYTES = 96 * 1024;
+
+      const tryFlushFrame = () => {
+        flushTimer = null;
+        if (ws.readyState !== WebSocket.OPEN || !pendingFrameBuf) return;
+        const now = Date.now();
+        const elapsed = now - lastFrameSentAt;
+        if (elapsed < MIN_FRAME_INTERVAL_MS || ws.bufferedAmount > MAX_WS_BUFFERED_BYTES) {
+          flushTimer = setTimeout(tryFlushFrame, Math.max(40, MIN_FRAME_INTERVAL_MS - elapsed));
+          return;
         }
+        const buf = pendingFrameBuf;
+        pendingFrameBuf = null;
+        lastFrameSentAt = now;
+        ws.send(buf, { binary: true });
       };
 
       cdp = await context.newCDPSession(currentPage);
-      cdp.on('Page.screencastFrame', async (frame) => {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'frame', data: frame.data }));
+      cdp.on('Page.screencastFrame', (frame) => {
+        cdp?.send('Page.screencastFrameAck', { sessionId: frame.sessionId }).catch(() => {});
+        if (ws.readyState !== WebSocket.OPEN) return;
+
+        const buf = Buffer.from(frame.data, 'base64');
+        const now = Date.now();
+        if (now - lastFrameSentAt >= MIN_FRAME_INTERVAL_MS && ws.bufferedAmount <= MAX_WS_BUFFERED_BYTES) {
+          pendingFrameBuf = null;
+          if (flushTimer) {
+            clearTimeout(flushTimer);
+            flushTimer = null;
+          }
+          lastFrameSentAt = now;
+          ws.send(buf, { binary: true });
+        } else {
+          pendingFrameBuf = buf;
+          if (!flushTimer) {
+            const waitMs = Math.max(30, MIN_FRAME_INTERVAL_MS - (now - lastFrameSentAt));
+            flushTimer = setTimeout(tryFlushFrame, waitMs);
+          }
         }
-        await cdp?.send('Page.screencastFrameAck', { sessionId: frame.sessionId }).catch(() => {});
       });
 
       await cdp.send('Page.startScreencast', {
         format: 'jpeg',
-        quality: 75,
-        maxWidth: 1280,
-        maxHeight: 800,
-        everyNthFrame: 1,
+        quality: 58,
+        maxWidth: 1024,
+        maxHeight: 680,
+        everyNthFrame: 2,
       });
 
-      // Trigger initial frame immediately
-      const firstShot = await currentPage.screenshot({ type: 'jpeg', quality: 75 }).catch(() => null);
+      const firstShot = await currentPage.screenshot({ type: 'jpeg', quality: 65 }).catch(() => null);
       if (firstShot && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'frame', data: firstShot.toString('base64') }));
+        lastFrameSentAt = Date.now();
+        ws.send(firstShot, { binary: true });
       }
-      sendMeta();
-      urlInterval = setInterval(sendMeta, 2000);
+      sendMeta(true);
+      urlInterval = setInterval(() => sendMeta(false), 2000);
 
-      ws.on('message', async (raw) => {
+      ws.on('message', (raw) => {
         if (!currentPage) return;
+        let msg: {
+          type: string;
+          action?: string;
+          x?: number;
+          y?: number;
+          button?: 'left' | 'right';
+          deltaX?: number;
+          deltaY?: number;
+          key?: string;
+          text?: string;
+        };
         try {
-          const msg = JSON.parse(raw.toString()) as {
-            type: string;
-            action?: string;
-            x?: number;
-            y?: number;
-            button?: 'left' | 'right';
-            deltaX?: number;
-            deltaY?: number;
-            key?: string;
-            text?: string;
-          };
-
-          if (msg.type === 'mouse' && typeof msg.x === 'number' && typeof msg.y === 'number') {
-            if (msg.action === 'move') {
-              await currentPage.mouse.move(msg.x, msg.y);
-            } else if (msg.action === 'down') {
-              await currentPage.mouse.move(msg.x, msg.y);
-              await currentPage.mouse.down({ button: msg.button || 'left' });
-            } else if (msg.action === 'up') {
-              await currentPage.mouse.move(msg.x, msg.y);
-              await currentPage.mouse.up({ button: msg.button || 'left' });
-            }
-          } else if (msg.type === 'wheel') {
-            await currentPage.mouse.wheel(Number(msg.deltaX || 0), Number(msg.deltaY || 0));
-          } else if (msg.type === 'key') {
-            if (msg.action === 'press' && msg.key) {
-              await currentPage.keyboard.press(msg.key);
-            } else if (msg.action === 'text' && msg.text) {
-              await currentPage.keyboard.insertText(msg.text);
-            }
-          } else if (msg.type === 'nav') {
-            if (msg.action === 'back') await currentPage.goBack().catch(() => {});
-            if (msg.action === 'reload') await currentPage.reload().catch(() => {});
-            sendMeta();
-          }
+          msg = JSON.parse(raw.toString());
         } catch {
-          // Ignore malformed input
+          return;
         }
+
+        const page = currentPage;
+        inputQueue = inputQueue
+          .then(async () => {
+            if (ws.readyState !== WebSocket.OPEN) return;
+            if (msg.type === 'mouse' && typeof msg.x === 'number' && typeof msg.y === 'number') {
+              const x = Math.max(0, Math.min(1024, Math.round(msg.x)));
+              const y = Math.max(0, Math.min(680, Math.round(msg.y)));
+              const btn = msg.button || 'left';
+              if (msg.action === 'click') {
+                await page.mouse.click(x, y, { button: btn });
+                sendMeta(false);
+              } else if (msg.action === 'move') {
+                await page.mouse.move(x, y);
+              } else if (msg.action === 'down') {
+                await page.mouse.move(x, y);
+                await page.mouse.down({ button: btn });
+              } else if (msg.action === 'up') {
+                await page.mouse.move(x, y);
+                await page.mouse.up({ button: btn });
+                sendMeta(false);
+              }
+            } else if (msg.type === 'wheel') {
+              await page.mouse.wheel(Number(msg.deltaX || 0), Number(msg.deltaY || 0));
+            } else if (msg.type === 'key') {
+              if (msg.action === 'press' && msg.key) {
+                await page.keyboard.press(msg.key);
+              } else if (msg.action === 'text' && msg.text) {
+                if (msg.text.length === 1) {
+                  await page.keyboard.type(msg.text);
+                } else {
+                  await page.keyboard.insertText(msg.text);
+                }
+              }
+            } else if (msg.type === 'nav') {
+              if (msg.action === 'back') await page.goBack().catch(() => {});
+              if (msg.action === 'reload') await page.reload().catch(() => {});
+              sendMeta(true);
+            }
+          })
+          .catch(() => {});
       });
 
       ws.on('close', cleanup);
@@ -1266,6 +1494,9 @@ export function mountIntegratedWorker(app: express.Express, httpServer: http.Ser
           .limit(10);
 
         for (const acc of activeAccounts || []) {
+          if ((activeViewerCounts.get(acc.id) || 0) > 0) {
+            continue;
+          }
           await syncInboxForAccount(supabaseAdmin, acc.id, acc.owner_id);
         }
       } catch {
